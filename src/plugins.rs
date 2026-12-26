@@ -1,10 +1,7 @@
 //! velors Plugin API (Phase B, v0.5.0) — see docs/PLUGINS.md.
 //!
-//! One typed-by-convention API, two transports sharing identical JSON
-//! payloads (docs/PLUGIN_API_DESIGN.md §5, with the WASM transport
-//! replaced by the native one for this release — wasmtime is a lower
-//! support tier on Android and would bloat the APK; the design doc's
-//! §10 spike has not been run on a phone):
+//! One typed-by-convention API, three transports sharing identical
+//! JSON payloads:
 //!
 //! * **subprocess JSON-RPC over stdio** — Python / PHP / Go (real
 //!   interpreters/binaries, crash-isolated by the OS). Desktop only:
@@ -16,6 +13,26 @@
 //!   plugin shares the server address space, a segfault/panic in it
 //!   kills velors (`panic = "abort"`), and it cannot be unloaded —
 //!   disable marks it inactive, reload needs a server restart.
+//! * **WASM** (`src/plugin_wasm.rs`, wasmi interpreter) — one
+//!   `.wasm` file, sandboxed: fuel-capped handlers (a hung
+//!   handler traps instead of freezing the tick), a linear-
+//!   memory cap, no WASI/ambient authority, only the
+//!   capability-gated `velors.*` host imports. Runs on Android
+//!   too, and hot-reloads transactionally like subprocess.
+//!
+//! Plugin forms: a folder (`plugins/<id>/velors-plugin.toml`,
+//! legacy), or ONE file dropped directly into `plugins/` —
+//! native `.so`/`.dll`/`.dylib` (descriptor embedded behind
+//! `velors_plugin_descriptor_json`), script
+//! `.py`/`.php`/`.js`/`.rb`/`.lua`/`.go`/`.sh`
+//! (`velors-plugin: {json}` header comment), or an executable
+//! binary such as a compiled Go plugin (embedded
+//! `velors-plugin: {json}` string). Archives (`.zip`/`.jar`/
+//! `.phar`/…) are never accepted as a plugin. A single-file
+//! plugin gets a data folder `plugins/<id>/` on first load
+//! (config.toml from its embedded default, data/, declared
+//! default files; user edits are never overwritten, new
+//! default config keys merge in with a backup).
 //!
 //! Core model (Bukkit/Paper/PocketMine/Endstone shape): manifest
 //! `velors-plugin.toml`, load → enable → disable lifecycle with
@@ -49,15 +66,12 @@
 //! plugin/event while it runs and the overrun is struck (mutation
 //! discarded) when it returns. 3 strikes auto-disable.
 //!
-//! Android/WASM: subprocess plugins cannot run on Android (no
-//! interpreter, exec restricted) and native `.so` loading from app
-//! storage is restricted, so both are guarded off there with a
-//! clear log line (see [`platform_plugin_support`]). The `wasm`
-//! runtime kind is recognised in manifests but has no transport
-//! yet — it fails to load honestly instead of pretending. WASM is
-//! the intended Android path (fuel/epoch deadlines, memory caps,
-//! same host-call surface); feasibility notes are in
-//! docs/PLUGINS.md.
+//! Android: subprocess plugins cannot run there (no interpreter,
+//! exec restricted) and native `.so` loading from app storage is
+//! restricted, so both are guarded off with a clear log line (see
+//! [`platform_plugin_support`]). WASM is the Android transport:
+//! fuel deadlines, memory caps, same host-call surface, and it
+//! runs on desktop too (docs/PLUGINS.md).
 //!
 //! BH lane7 (Velors wiring): `velors-mod-vocab` (lib `mod_vocab`, dep alias `mod_api`)
 //! is called directly — a Bedrock [`Manifest`] converts to its
@@ -700,6 +714,21 @@ pub struct Manifest {
     /// unrestricted), `Some(set)` = only these sensitive host
     /// calls are allowed. See [`KNOWN_CAPABILITIES`].
     pub capabilities: Option<Vec<String>>,
+    /// Embedded default `config.toml` text (single-file
+    /// descriptor/header `default_config`, or the same key in a
+    /// folder manifest). Written on first load; on later loads
+    /// only keys the user does not have yet are merged in (the
+    /// pre-merge file is kept as `config.toml.bak`).
+    pub default_config: Option<String>,
+    /// Embedded default files (descriptor/header/manifest
+    /// `default_files`): safe relative path -> bytes, extracted
+    /// into the plugin folder on load only when missing; an
+    /// existing file is never overwritten.
+    pub default_files: Vec<(String, Vec<u8>)>,
+    /// WASM linear-memory cap in MiB
+    /// (`runtime.wasm_memory_mb`, default 64, clamped
+    /// 1..=512). Ignored by the other transports.
+    pub wasm_memory_mb: u64,
 }
 
 impl Manifest {
@@ -933,6 +962,22 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
         .map_err(|e| format!("{}: {}", path.display(), e))?;
     let folder = dir.file_name().map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default();
+    parse_manifest_value(&v, &path.display().to_string(), &folder)
+}
+
+/// Shared manifest validation for every plugin form: a folder
+/// `velors-plugin.toml`, a native single-file descriptor
+/// (`velors_plugin_descriptor_json`), a script single-file
+/// `velors-plugin: {json}` header line, and a binary-embedded
+/// `velors-plugin: {json}` marker all carry the same fields and
+/// go through this one parser, so the forms cannot drift.
+/// `source` names the file in errors; `fallback_id` is the
+/// folder/file-stem id used when the manifest omits `id`.
+fn parse_manifest_value(v: &Json, source: &str, fallback_id: &str)
+    -> Result<Manifest, String>
+{
+    let v = v.clone();
+    let folder = fallback_id.to_string();
     // Present-but-wrong-type registration fields are a
     // manifest error, never a silent default: `id = 5`
     // used to fall back to the folder name, `kind = 5`
@@ -940,7 +985,7 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
     // postworld (below), and a string capability value
     // was granted. Absent fields keep their defaults.
     let bad = |what: String| -> String {
-        format!("{}: {}", path.display(), what)
+        format!("{}: {}", source, what)
     };
     let id = {
         let id = reg_text(&v, "id", 64, false)
@@ -950,7 +995,7 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
     if id.is_empty() || id.len() > 64
         || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
     {
-        return Err(format!("{}: bad plugin id {:?}", path.display(), id));
+        return Err(format!("{}: bad plugin id {:?}", source, id));
     }
     let runtime = match v.get("runtime") {
         None => json!({}),
@@ -976,8 +1021,7 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
         }
         "rust" | "native" | "cdylib" => "native".into(),
         "subprocess" | "python" | "php" | "go" => "subprocess".into(),
-        // Recognised so the failure is honest ("no WASM transport
-        // yet") instead of "unknown runtime.kind".
+        // Sandboxed wasmi transport (src/plugin_wasm.rs).
         "wasm" | "wasi" => "wasm".into(),
         other => return Err(format!("plugin {}: unknown runtime.kind {:?}", id, other)),
     };
@@ -1251,6 +1295,12 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
             Some(list)
         }
     };
+    let wasm_memory_mb = match runtime.get("wasm_memory_mb") {
+        None => crate::plugin_wasm::DEFAULT_WASM_MEMORY_MB,
+        Some(d) => d.as_u64().ok_or_else(|| format!(
+            "plugin {}: runtime.wasm_memory_mb must \
+             be an unsigned integer", id))?,
+    }.clamp(1, crate::plugin_wasm::MAX_WASM_MEMORY_MB);
     let deadline_ms = match runtime.get("event_deadline_ms") {
         None => DEFAULT_DEADLINE_MS,
         Some(d) => d.as_u64().ok_or_else(|| format!(
@@ -1270,6 +1320,74 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
         if !provides.contains(&raw) {
             provides.push(raw);
         }
+    }
+    // Embedded defaults (single-file forms carry these inside
+    // the plugin file itself; a folder manifest may too).
+    let default_config = match v.get("default_config") {
+        None => None,
+        Some(Json::String(text)) if text.len() <= 262_144 => {
+            // Must be valid TOML now, not a broken config.toml
+            // discovered by the user on first load.
+            text.parse::<toml::Value>().map_err(|e| format!(
+                "plugin {}: default_config is not valid TOML: {}",
+                id, e))?;
+            Some(text.clone())
+        }
+        Some(_) => return Err(format!(
+            "plugin {}: default_config must be a TOML string of              at most 262144 bytes", id)),
+    };
+    let mut default_files: Vec<(String, Vec<u8>)> = Vec::new();
+    match v.get("default_files") {
+        None => {}
+        Some(Json::Object(files)) if files.len() <= 128 => {
+            let mut total = 0usize;
+            for (rel, spec) in files {
+                let rel = safe_default_rel_path(rel).ok_or_else(|| {
+                    format!(
+                        "plugin {}: bad default_files path {:?}                          (want a relative path inside the plugin                          folder, no .. or absolute paths)",
+                        id, rel)
+                })?;
+                let bytes = match spec {
+                    Json::String(text) => text.clone().into_bytes(),
+                    Json::Object(obj) => {
+                        match (obj.get("content"),
+                               obj.get("content_base64")) {
+                            (Some(Json::String(text)), None) =>
+                                text.clone().into_bytes(),
+                            (None, Some(Json::String(b64))) =>
+                                decode_base64(b64).ok_or_else(|| {
+                                    format!(
+                                        "plugin {}: default_files                                          {:?} content_base64 is                                          not valid base64",
+                                        id, rel)
+                                })?,
+                            _ => return Err(format!(
+                                "plugin {}: default_files {:?}                                  needs exactly one of content /                                  content_base64", id, rel)),
+                        }
+                    }
+                    _ => return Err(format!(
+                        "plugin {}: default_files {:?} must be a                          string or {{content|content_base64}}",
+                        id, rel)),
+                };
+                if bytes.len() > 1_048_576 {
+                    return Err(format!(
+                        "plugin {}: default_files {:?} is over                          1048576 bytes", id, rel));
+                }
+                total += bytes.len();
+                if total > 8_388_608 {
+                    return Err(format!(
+                        "plugin {}: default_files total over                          8388608 bytes", id));
+                }
+                if default_files.iter().any(|(old, _)| *old == rel) {
+                    return Err(format!(
+                        "plugin {}: default_files {:?} twice",
+                        id, rel));
+                }
+                default_files.push((rel, bytes));
+            }
+            default_files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Some(_) => return Err(format!(
+            "plugin {}: default_files must be a table of at              most 128 path -> content entries", id)),
     }
     Ok(Manifest {
         name: if name.is_empty() { id.clone() } else { name },
@@ -1306,10 +1424,545 @@ pub fn parse_manifest(dir: &Path) -> Result<Manifest, String> {
         commands,
         permissions,
         capabilities,
+        default_config,
+        default_files,
+        wasm_memory_mb,
         id,
     })
 }
 
+/// A `default_files` key / extracted path that cannot leave the
+/// plugin folder: relative, `/`-separated, no empty / `.` / `..`
+/// components, no backslash or control characters, and never
+/// the server-managed names (`config.toml` is the user's,
+/// `velors-plugin.toml` would turn a data folder into a folder
+/// plugin, `data/kv.json` is the KV store).
+fn safe_default_rel_path(rel: &str) -> Option<String> {
+    if rel.is_empty() || rel.len() > 512
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > 16
+        || parts.iter().any(|part| {
+            part.is_empty() || *part == "." || *part == ".."
+        })
+    {
+        return None;
+    }
+    let joined = parts.join("/");
+    if matches!(joined.as_str(),
+        "config.toml" | "config.toml.bak" | "velors-plugin.toml"
+        | "data/kv.json")
+    {
+        return None;
+    }
+    Some(joined)
+}
+
+/// Minimal strict base64 (standard alphabet, padding required
+/// only at the end) for `default_files` binary content; no new
+/// dependency for one descriptor field.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes()
+        .filter(|c| !c.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let last = (i + 1) * 4 == bytes.len();
+        let pad = chunk.iter().filter(|c| **c == b'=').count();
+        if pad > 2 || (pad > 0 && !last)
+            || (pad == 1 && chunk[3] != b'=')
+            || (pad == 2 && (chunk[2] != b'=' || chunk[3] != b'='))
+        {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for (j, c) in chunk.iter().enumerate() {
+            acc <<= 6;
+            if j < 4 - pad {
+                acc |= val(*c)?;
+            }
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+
+// ---------------------------------------------------------------------------
+// Plugin discovery: folder plugins and single-file plugins
+// ---------------------------------------------------------------------------
+//
+// Every ordinary plugin form other server software accepts is a
+// first-class velors plugin; the one form that is NOT accepted
+// is an archive (`.zip` and friends — a plugin download is the
+// single compiled/script file itself, never a zip to unpack):
+//
+// * folder: `plugins/<id>/velors-plugin.toml` + entry (legacy,
+//   unchanged);
+// * native single file: `plugins/<id>.so|.dll|.dylib` — the
+//   manifest + default config + default files are embedded in
+//   the binary behind the `velors_plugin_descriptor_json`
+//   symbol (Rust SDK `export_plugin!(T, descriptor = "...")`);
+//   a binary without the symbol still loads with defaults
+//   derived from the file name;
+// * script single file: `plugins/<id>.py|.php|.js|.mjs|.rb|
+//   .lua|.go|.sh` — manifest embedded in a header comment line
+//   `velors-plugin: {json}` near the top of the file;
+// * executable single file: `plugins/<id>` (executable bit) or
+//   `plugins/<id>.exe` — e.g. a compiled Go binary; manifest
+//   embedded as a `velors-plugin: {json}` string in the binary
+//   (Go SDK `velors.SetDescriptor(...)`), else file-name
+//   defaults;
+// * `plugins/<id>.wasm` — manifest embedded in the module's
+//   `velors` custom section (same descriptor JSON); sandboxed
+//   wasmi runtime, see `src/plugin_wasm.rs`.
+//
+// A single-file plugin's data folder is `plugins/<id>/`, created
+// on first load with `config.toml`, `data/` and its declared
+// default files. That folder is NOT a folder plugin (no
+// manifest in it); deleting the single file disables the
+// plugin and keeps the data.
+
+/// Archive extensions that are never accepted as a plugin.
+/// `.jar`/`.phar` are zip-family archives too: velors plugins
+/// are one file (or a folder), not an archive to unpack.
+const ARCHIVE_PLUGIN_EXTS: &[&str] = &[
+    "zip", "jar", "phar", "tar", "gz", "tgz", "bz2", "xz", "rar",
+    "7z",
+];
+
+/// Script extensions run through an interpreter (subprocess
+/// transport), mapped to argv in `spawn_subprocess`.
+const SCRIPT_PLUGIN_EXTS: &[&str] = &[
+    "py", "php", "js", "mjs", "cjs", "rb", "lua", "go", "sh",
+    "bat", "cmd",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingleFileKind {
+    Native,
+    Script,
+    Binary,
+    Wasm,
+}
+
+/// The native library extension for this platform; a native
+/// plugin for another platform is skipped with a log line
+/// instead of a dlopen error (dropping all three builds into
+/// plugins/ is a normal thing to do).
+fn native_plugin_ext() -> &'static str {
+    if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    }
+}
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Classify a regular file directly inside `plugins/`.
+/// `None` = not a plugin file (ignored silently: README,
+/// permissions.json, stray config, …). Archive files are
+/// classified by the caller so it can log the refusal.
+fn single_file_kind(path: &Path) -> Option<SingleFileKind> {
+    let ext = file_ext_lower(path);
+    match ext.as_str() {
+        "so" | "dll" | "dylib" => Some(SingleFileKind::Native),
+        "wasm" => Some(SingleFileKind::Wasm),
+        "exe" => Some(SingleFileKind::Binary),
+        _ if SCRIPT_PLUGIN_EXTS.contains(&ext.as_str()) => {
+            Some(SingleFileKind::Script)
+        }
+        "" => {
+            // Extensionless executable (a compiled Go/C/Rust
+            // binary dropped into plugins/).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let exec = std::fs::metadata(path)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false);
+                if exec {
+                    return Some(SingleFileKind::Binary);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Id derived from a single file's name when it carries no
+/// embedded descriptor: the stem, with the `lib` prefix cargo
+/// puts on cdylib outputs stripped (`libhello.so` -> `hello`).
+fn fallback_id_for_file(path: &Path, kind: SingleFileKind) -> String {
+    let stem = path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if kind == SingleFileKind::Native {
+        if let Some(rest) = stem.strip_prefix("lib") {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    stem
+}
+
+/// One discovered plugin, ready for dependency ordering.
+/// `dir` is the plugin folder (folder plugin) or the data
+/// folder `plugins/<id>/` (single file); `source_file` is the
+/// single file itself, `None` for a folder plugin.
+struct DiscoveredPlugin {
+    manifest: Manifest,
+    dir: PathBuf,
+    source_file: Option<PathBuf>,
+}
+
+/// Scan `plugins/` for every plugin form. Single files come
+/// first (sorted), then folders (sorted): when a single file
+/// and a folder declare the same id the single file wins —
+/// the folder is that plugin's data folder, and a stray
+/// manifest inside it must not shadow the real plugin.
+/// Duplicate-id, api-compat and capability handling stay with
+/// the caller (`load_all` / `load_all_new`).
+fn discover_plugins(plugins_dir: &Path) -> Vec<DiscoveredPlugin> {
+    discover_plugins_excluding(plugins_dir, &HashSet::new())
+}
+
+fn discover_plugins_excluding(
+    plugins_dir: &Path,
+    known_ids: &HashSet<String>,
+) -> Vec<DiscoveredPlugin> {
+    let mut out: Vec<DiscoveredPlugin> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten()
+        .map(|e| e.path()).collect();
+    paths.sort();
+    // Single files first.
+    for path in &paths {
+        let name = path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with('.') || !path.is_file() {
+            continue;
+        }
+        let ext = file_ext_lower(path);
+        if ARCHIVE_PLUGIN_EXTS.contains(&ext.as_str()) {
+            log_line(format!(
+                "[plugins] [!] {}: archive plugins are not \
+                 accepted — drop the single plugin file itself \
+                 (.wasm/.so/.dll/.dylib/.py/.php/executable) or a \
+                 plugin folder into plugins/, not a .{}",
+                path.display(), ext));
+            continue;
+        }
+        let Some(kind) = single_file_kind(path) else {
+            continue;
+        };
+        // Rescan: a file whose fallback id is already loaded
+        // is not probed again (no repeated dlopen/descriptor
+        // call for a running native plugin).
+        if known_ids.contains(&fallback_id_for_file(path, kind)) {
+            continue;
+        }
+        if kind == SingleFileKind::Native
+            && ext != native_plugin_ext()
+        {
+            log_line(format!(
+                "[plugins] {}: native plugin for another \
+                 platform (.{} here, this server loads .{}) — \
+                 skipped",
+                path.display(), ext, native_plugin_ext()));
+            continue;
+        }
+        match parse_single_file_plugin(path, plugins_dir, kind) {
+            Ok(found) => out.push(found),
+            Err(e) => log_line(format!("[plugins] [!] {}", e)),
+        }
+    }
+    // Then folder plugins (legacy form, unchanged).
+    for path in &paths {
+        if !path.is_dir()
+            || !path.join("velors-plugin.toml").exists()
+        {
+            continue;
+        }
+        match parse_manifest(path) {
+            Ok(manifest) => out.push(DiscoveredPlugin {
+                manifest,
+                dir: path.clone(),
+                source_file: None,
+            }),
+            Err(e) => log_line(format!("[plugins] [!] {}", e)),
+        }
+    }
+    out
+}
+
+/// Parse one single-file plugin: read its embedded descriptor
+/// (or derive defaults), force the runtime kind/entry to the
+/// file itself, and point its data folder at `plugins/<id>/`.
+fn parse_single_file_plugin(
+    path: &Path,
+    plugins_dir: &Path,
+    kind: SingleFileKind,
+) -> Result<DiscoveredPlugin, String> {
+    let fallback_id = fallback_id_for_file(path, kind);
+    let descriptor = match kind {
+        SingleFileKind::Native => native_descriptor(path)?,
+        SingleFileKind::Script => script_descriptor(path)?,
+        SingleFileKind::Binary => binary_descriptor(path),
+        SingleFileKind::Wasm => wasm_descriptor(path)?,
+    };
+    let mut v = match descriptor {
+        Some(v) => v,
+        None => {
+            log_line(format!(
+                "[plugins] {}: no embedded velors descriptor — \
+                 loading with defaults (id from the file name, \
+                 legacy unrestricted capabilities; embed a \
+                 descriptor to declare name/version/config, \
+                 see docs/PLUGINS.md)",
+                path.display()));
+            json!({})
+        }
+    };
+    if !v.is_object() {
+        return Err(format!(
+            "{}: embedded descriptor must be a JSON object",
+            path.display()));
+    }
+    // The file on disk is the entry, whatever the descriptor
+    // says: a descriptor must not redirect the loader to a
+    // different file than the one the operator dropped in.
+    let source_file = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    let runtime_kind = match kind {
+        SingleFileKind::Native => "native",
+        SingleFileKind::Wasm => "wasm",
+        SingleFileKind::Script | SingleFileKind::Binary => {
+            "subprocess"
+        }
+    };
+    let runtime = v.get_mut("runtime")
+        .filter(|r| r.is_object())
+        .map(|r| r.clone())
+        .unwrap_or_else(|| json!({}));
+    let mut runtime = runtime;
+    runtime["kind"] = json!(runtime_kind);
+    runtime["entry"] = json!(source_file.to_string_lossy());
+    if let Some(obj) = runtime.as_object_mut() {
+        obj.remove("command");
+    }
+    v["runtime"] = runtime;
+    let manifest = parse_manifest_value(
+        &v, &path.display().to_string(), &fallback_id)?;
+    let dir = plugins_dir.join(&manifest.id);
+    Ok(DiscoveredPlugin {
+        manifest,
+        dir,
+        source_file: Some(source_file),
+    })
+}
+
+/// Native descriptor: the `velors_plugin_descriptor_json`
+/// symbol returning a static NUL-terminated JSON string.
+/// Missing symbol -> binary marker scan -> `None` (defaults).
+/// A present-but-broken descriptor is an error, not a silent
+/// default: the author embedded one and it must be honoured.
+fn native_descriptor(path: &Path) -> Result<Option<Json>, String> {
+    if cfg!(target_os = "android")
+        && std::env::var_os("VELORS_ALLOW_NATIVE_ANDROID").is_none()
+    {
+        // load_native refuses on Android; do not dlopen here
+        // either. Defaults keep the entry visible in /plugins
+        // with the honest load failure.
+        return Ok(None);
+    }
+    let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
+        format!(
+            "load native plugin {}: {} (native plugins are \
+             per-platform builds)", path.display(), e)
+    })?;
+    type DescriptorFn = unsafe extern "C" fn() -> *const c_char;
+    let symbol: Result<libloading::Symbol<DescriptorFn>, _> =
+        unsafe { lib.get(b"velors_plugin_descriptor_json\0") };
+    match symbol {
+        Ok(descriptor) => {
+            let ptr = unsafe { descriptor() };
+            if ptr.is_null() {
+                return Err(format!(
+                    "{}: velors_plugin_descriptor_json returned \
+                     null", path.display()));
+            }
+            let text = unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map_err(|_| format!(
+                    "{}: descriptor is not UTF-8", path.display()))?;
+            if text.len() > 1_048_576 {
+                return Err(format!(
+                    "{}: descriptor over 1048576 bytes",
+                    path.display()));
+            }
+            let v: Json = serde_json::from_str(text).map_err(|e| {
+                format!("{}: descriptor JSON: {}", path.display(), e)
+            })?;
+            Ok(Some(v))
+        }
+        Err(_) => Ok(binary_descriptor(path)),
+    }
+}
+
+/// WASM descriptor: the `velors` custom section inside the
+/// module (same JSON as the native descriptor symbol), else
+/// the `velors-plugin: {json}` marker string, else `None`
+/// (file-name defaults). A present-but-broken custom section
+/// is an error, like a broken native descriptor.
+fn wasm_descriptor(path: &Path) -> Result<Option<Json>, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f
+            .take((crate::plugin_wasm::MAX_WASM_MODULE_BYTES + 1)
+                as u64)
+            .read_to_end(&mut buf))
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    if buf.len() > crate::plugin_wasm::MAX_WASM_MODULE_BYTES {
+        return Err(format!(
+            "{}: wasm module over {} bytes",
+            path.display(),
+            crate::plugin_wasm::MAX_WASM_MODULE_BYTES));
+    }
+    if buf.len() < 8 || &buf[..4] != b"\0asm" {
+        return Err(format!(
+            "{}: not a WebAssembly module (bad magic)",
+            path.display()));
+    }
+    match crate::plugin_wasm::descriptor_from_wasm(&buf) {
+        Ok(Some(v)) => Ok(Some(v)),
+        Ok(None) => Ok(binary_descriptor(path)),
+        Err(e) => Err(format!("{}: {}", path.display(), e)),
+    }
+}
+
+/// Script descriptor: a header comment line
+/// `velors-plugin: {json}` within the first 64 lines, e.g.
+/// `# velors-plugin: {"id":"hello","version":"1.0.0",...}`
+/// (Python/shell/Ruby), `// velors-plugin: {...}` (PHP/JS/Go),
+/// or `/* velors-plugin: {...} */`. A present-but-broken
+/// header is an error, not a silent default.
+fn script_descriptor(path: &Path) -> Result<Option<Json>, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(131_072).read_to_end(&mut buf))
+        .map_err(|e| format!("{}: {}", path.display(), e))?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().take(64) {
+        let Some(pos) = line.find("velors-plugin:") else {
+            continue;
+        };
+        let mut json_text = line[pos + "velors-plugin:".len()..]
+            .trim();
+        if let Some(stripped) = json_text.strip_suffix("*/") {
+            json_text = stripped.trim();
+        }
+        let v: Json = serde_json::from_str(json_text)
+            .map_err(|e| format!(
+                "{}: velors-plugin header JSON: {} (the header \
+                 is one line: velors-plugin: {{...}})",
+                path.display(), e))?;
+        return Ok(Some(v));
+    }
+    Ok(None)
+}
+
+/// Binary-embedded descriptor: a `velors-plugin: {json}`
+/// string inside an executable (Go `velors.SetDescriptor`,
+/// or any language embedding that literal). The JSON object
+/// is scanned with balanced braces. An unparseable marker is
+/// a warning + defaults, not an error: the bytes could be an
+/// unrelated string in a binary that never meant to declare
+/// a descriptor.
+fn binary_descriptor(path: &Path) -> Option<Json> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path).ok()?
+        .take(134_217_728).read_to_end(&mut buf).ok()?;
+    let marker: &[u8] = b"velors-plugin:";
+    let pos = buf.windows(marker.len())
+        .position(|w| w == marker)?;
+    let rest = &buf[pos + marker.len()..];
+    let start = rest.iter().position(|b| *b == b'{')?;
+    if start > 64 {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (i, b) in rest[start..].iter().enumerate() {
+        if i > 1_048_576 {
+            break;
+        }
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'{' if !in_string => depth += 1,
+            b'}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(start + i + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    match serde_json::from_slice::<Json>(&rest[start..end]) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log_line(format!(
+                "[plugins] [!] {}: embedded velors-plugin \
+                 marker is not valid JSON ({}) — loading with \
+                 defaults", path.display(), e));
+            None
+        }
+    }
+}
 
 /// Bedrock numeric dimension id -> upstream `mod_api::DimensionKey`
 /// (BH lane7, direct type). Custom ids are not interned here (no
@@ -4937,9 +5590,10 @@ fn scheduler_ticks_to_ms(ticks: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// What plugin transports can actually run on this platform.
-/// Headline honesty: on Android today the answer is "none" —
-/// subprocess has no interpreter/exec, native `.so` loading from
-/// app storage is restricted, and WASM has no transport yet.
+/// Headline honesty: on Android only WASM runs — subprocess
+/// has no interpreter/exec and native `.so` loading from app
+/// storage is restricted; the WASM transport (wasmi, fuel +
+/// memory caps) is the Android path.
 pub fn platform_plugin_support() -> Json {
     let android = cfg!(target_os = "android");
     json!({
@@ -4948,17 +5602,17 @@ pub fn platform_plugin_support() -> Json {
         "subprocess": !android,
         "native": !android
             || std::env::var_os("VELORS_ALLOW_NATIVE_ANDROID").is_some(),
-        "wasm": false,
+        "wasm": true,
         "api": PLUGIN_API_VERSION,
         "notes": if android {
             "Android: subprocess plugins cannot run (no interpreter, \
              exec restricted); native .so loading from app storage \
              is restricted (set VELORS_ALLOW_NATIVE_ANDROID=1 only \
-             for a verified sideload); WASM transport not yet \
-             implemented — plugins are desktop-only for now."
+             for a verified sideload); WASM (.wasm) plugins \
+             run sandboxed on Android too."
         } else {
-            "Desktop: subprocess (Python/PHP/Go) and native Rust \
-             plugins run; WASM transport not yet implemented."
+            "Desktop: subprocess (Python/PHP/Go), native Rust \
+             and sandboxed WASM (.wasm) plugins run."
         },
     })
 }
@@ -5221,7 +5875,10 @@ fn log_plugin_stdout_line(plugin_id: &str, line: &str) {
     log_line(format!("[plugin:{}] {}", plugin_id, capped));
 }
 
-fn spawn_subprocess(m: &Manifest, dir: &Path) -> Result<Proc, String> {
+fn spawn_subprocess(m: &Manifest, dir: &Path,
+                   source_file: Option<&Path>)
+    -> Result<Proc, String>
+{
     if cfg!(target_os = "android") {
         return Err(format!(
             "plugin {}: subprocess plugins cannot run on Android \
@@ -5229,25 +5886,73 @@ fn spawn_subprocess(m: &Manifest, dir: &Path) -> Result<Proc, String> {
              restricted) — desktop only; WASM is the planned \
              Android transport (not yet implemented)", m.id));
     }
+    // Entry -> interpreter. A single-file entry is an absolute
+    // path (the file in plugins/); a folder entry is relative
+    // to the plugin folder (the subprocess cwd). Every script
+    // form other server software accepts is covered; an
+    // unknown entry is executed directly (compiled binary).
+    let entry_path = Path::new(&m.entry);
+    let ext = file_ext_lower(entry_path);
     let argv: Vec<String> = if let Some(cmd) = &m.command {
         cmd.clone()
-    } else if m.entry.ends_with(".py") {
-        vec![python_exe(), m.entry.clone()]
-    } else if m.entry.ends_with(".php") {
-        vec!["php".into(), m.entry.clone()]
-    } else if m.entry.ends_with(".go") {
-        vec!["go".into(), "run".into(), m.entry.clone()]
     } else {
-        vec![format!("./{}", m.entry)]
+        match ext.as_str() {
+            "py" => vec![python_exe(), m.entry.clone()],
+            "php" => {
+                // Single-file PHP finds the materialised SDK
+                // in its data folder via include_path
+                // (`require 'Velors.php'`).
+                if source_file.is_some() {
+                    vec!["php".into(), "-d".into(),
+                         format!("include_path={}{}.",
+                                 dir.display(),
+                                 if cfg!(windows) { ";" }
+                                 else { ":" }),
+                         m.entry.clone()]
+                } else {
+                    vec!["php".into(), m.entry.clone()]
+                }
+            }
+            "js" | "mjs" | "cjs" => {
+                vec!["node".into(), m.entry.clone()]
+            }
+            "rb" => vec!["ruby".into(), m.entry.clone()],
+            "lua" => vec!["lua".into(), m.entry.clone()],
+            "go" => vec!["go".into(), "run".into(),
+                         m.entry.clone()],
+            "sh" => vec!["sh".into(), m.entry.clone()],
+            "bat" | "cmd" => vec!["cmd".into(), "/C".into(),
+                                  m.entry.clone()],
+            _ if entry_path.is_absolute() => vec![m.entry.clone()],
+            _ => vec![format!("./{}", m.entry)],
+        }
     };
     if argv.is_empty() {
         return Err("empty runtime command".into());
     }
+    let plugin_file = source_file
+        .map(|f| f.to_path_buf())
+        .unwrap_or_else(|| dir.join(&m.entry));
+    // Python single-file plugins import the SDK materialised
+    // in the data folder; folder plugins keep their bundled
+    // copy first (script dir precedes PYTHONPATH anyway).
+    let pythonpath = {
+        let existing = std::env::var_os("PYTHONPATH");
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(existing) = existing {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(paths)
+            .unwrap_or_else(|_| dir.as_os_str().to_os_string())
+    };
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(dir)
         .env("VELORS_PLUGIN_ID", &m.id)
         .env("VELORS_PLUGIN_DIR", dir)
+        .env("VELORS_DATA_DIR", dir.join("data"))
+        .env("VELORS_PLUGIN_FILE", &plugin_file)
+        .env("PYTHONPATH", &pythonpath)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -5385,6 +6090,27 @@ unsafe extern "C" fn native_host_log(level: *const c_char, msg: *const c_char) {
 
 /// Returns a host-owned NUL-terminated JSON string, valid until the
 /// next host_call on this thread (the SDK copies it immediately).
+/// Host-call entry for the WASM transport's `velors.host_call`
+/// import. The manager pointer rides the same thread-local the
+/// native transport uses (set by `with_plugin_context` around
+/// every guest call); the plugin id comes from the host-side
+/// store state, never from the guest. Capability gating is
+/// `handle_host_call`'s, identical for every transport.
+pub(crate) fn wasm_host_dispatch(
+    plugin_id: &str,
+    call: &str,
+    args: &Json,
+) -> Json {
+    let mgr_ptr = CURRENT_MANAGER.with(|c| c.get());
+    if mgr_ptr.is_null() {
+        return json!({"error": "no plugin context"});
+    }
+    match unsafe { (*mgr_ptr).handle_host_call(plugin_id, call, args) } {
+        Ok(v) => v,
+        Err(e) => json!({"error": e}),
+    }
+}
+
 unsafe extern "C" fn native_host_call(
     call: *const c_char,
     args_json: *const c_char,
@@ -5482,11 +6208,18 @@ enum Runtime {
     None,
     Subprocess(Box<Proc>),
     Native(Box<Native>),
+    Wasm(Box<crate::plugin_wasm::WasmPlugin>),
 }
 
 struct Plugin {
     manifest: Manifest,
+    /// Plugin folder (folder plugin) or data folder
+    /// `plugins/<id>/` (single file). config.toml, data/,
+    /// kv.json and files.* all live under here either way.
     dir: PathBuf,
+    /// The single plugin file in `plugins/`; `None` for a
+    /// folder plugin.
+    source_file: Option<PathBuf>,
     state: PluginState,
     runtime: Runtime,
     strikes: u32,
@@ -5838,17 +6571,15 @@ impl PluginManager {
             return;
         }
         let dir = self.plugins_dir();
-        let mut manifests: Vec<(Manifest, PathBuf)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten()
-                .map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            paths.sort();
-            for path in paths {
-                if !path.join("velors-plugin.toml").exists() {
-                    continue;
-                }
-                match parse_manifest(&path) {
-                    Ok(m) => {
+        let _ = std::fs::create_dir_all(&dir);
+        let mut manifests: Vec<DiscoveredPlugin> = Vec::new();
+        {
+            for found in discover_plugins(&dir) {
+                let path = found.source_file.clone()
+                    .unwrap_or_else(|| found.dir.clone());
+                {
+                    let m = &found.manifest;
+                    {
                         if !api_compatible(&m.api) {
                             log_line(format!(
                                 "[plugins] {}: api {:?} does not accept \
@@ -5870,7 +6601,7 @@ impl PluginManager {
                         // order) wins, like load_all_new.
                         if self.plugin_index(&m.id).is_some()
                             || manifests.iter()
-                                .any(|(old, _)| old.id == m.id)
+                                .any(|old| old.manifest.id == m.id)
                         {
                             log_line(format!(
                                 "[plugins] {}: duplicate plugin \
@@ -5886,9 +6617,8 @@ impl PluginManager {
                                  API (declare capabilities to gate \
                                  sensitive calls)", m.id));
                         }
-                        manifests.push((m, path));
+                        manifests.push(found);
                     }
-                    Err(e) => log_line(format!("[plugins] [!] {}", e)),
                 }
             }
         }
@@ -5898,7 +6628,8 @@ impl PluginManager {
         // and it must not read as a missing dependency just
         // because its entry was skipped above as a duplicate.
         let mut known: HashSet<String> = manifests.iter()
-            .flat_map(|(m, _)| {
+            .flat_map(|found| {
+                let m = &found.manifest;
                 let mut ids = vec![m.id.clone()];
                 ids.extend(m.provides.clone());
                 ids
@@ -5913,13 +6644,13 @@ impl PluginManager {
                 placed.insert(provided.clone());
             }
         }
-        let mut ordered: Vec<(Manifest, PathBuf)> = Vec::new();
+        let mut ordered: Vec<DiscoveredPlugin> = Vec::new();
         let mut remaining = manifests;
         loop {
             let mut progress = false;
             let mut i = 0;
             while i < remaining.len() {
-                let (m, _) = &remaining[i];
+                let m = &remaining[i].manifest;
                 let missing_required: Vec<&str> = m.dependencies.iter()
                     .filter(|(d, req)| *req && !known.contains(d))
                     .map(|(d, _)| d.as_str()).collect();
@@ -5935,12 +6666,12 @@ impl PluginManager {
                     placed.contains(d) || !known.contains(d)
                 });
                 if ready {
-                    let (m, path) = remaining.remove(i);
-                    placed.insert(m.id.clone());
-                    for p in &m.provides {
+                    let found = remaining.remove(i);
+                    placed.insert(found.manifest.id.clone());
+                    for p in &found.manifest.provides {
                         placed.insert(p.clone());
                     }
-                    ordered.push((m, path));
+                    ordered.push(found);
                     progress = true;
                 } else {
                     i += 1;
@@ -5950,9 +6681,10 @@ impl PluginManager {
                 break;
             }
         }
-        for (m, _) in &remaining {
+        for found in &remaining {
             log_line(format!(
-                "[plugins] {}: dependency cycle — skipped", m.id));
+                "[plugins] {}: dependency cycle — skipped",
+                found.manifest.id));
         }
         if ordered.is_empty() && self.plugins.is_empty() {
             log_line("[plugins] no plugins found in plugins/ \
@@ -5961,8 +6693,9 @@ impl PluginManager {
             // once-only world.load/server.load announcement
             // below is consumed here, not by a later rescan.
         }
-        for (manifest, path) in ordered {
-            self.load_one(manifest, path);
+        for found in ordered {
+            self.load_one(found.manifest, found.dir,
+                          found.source_file);
         }
         // Enable phase (all on_load first, Bukkit order).
         let ids: Vec<String> = self.plugins.iter()
@@ -6005,37 +6738,16 @@ impl PluginManager {
         }
     }
 
-    fn load_one(&mut self, manifest: Manifest, dir: PathBuf) {
+    fn load_one(&mut self, manifest: Manifest, dir: PathBuf,
+                source_file: Option<PathBuf>) {
         let id = manifest.id.clone();
-        // Per-plugin config.toml + data/ (created from defaults).
-        let _ = std::fs::create_dir_all(dir.join("data"));
+        // Folder + data/ + config.toml + default files (+ SDK
+        // copy for single-file scripts), created/refreshed
+        // from the embedded defaults without ever overwriting
+        // user edits.
+        materialize_plugin_data(
+            &manifest, &dir, source_file.as_deref());
         let config_path = dir.join("config.toml");
-        if !config_path.exists() {
-            // Velors no_follow: a link planted at config.toml
-            // (dangling, so `exists()` is false) is replaced,
-            // never written through -- `fs::copy` would follow
-            // it outside the plugin dir. Plugin dir is the
-            // trusted root, so a linked parent below it is
-            // refused too.
-            let default = dir.join("config.default.toml");
-            // Read the default no-follow too: a linked
-            // config.default.toml must not pull an outside
-            // file into the plugin's config.
-            let mut read_options = std::fs::OpenOptions::new();
-            read_options.read(true);
-            let bytes = velors_core::no_follow::open(
-                    &read_options, &default)
-                .and_then(|mut f| {
-                    use std::io::Read;
-                    let mut b = Vec::new();
-                    f.read_to_end(&mut b).map(|_| b)
-                })
-                .unwrap_or_else(|_|
-                    format!("# {} configuration (velors plugin)\n", id)
-                        .into_bytes());
-            let _ = velors_core::no_follow::write_in(
-                &config_path, &bytes, false, &dir);
-        }
         let config = read_toml_json(&config_path);
         let kv = std::fs::read_to_string(dir.join("data").join("kv.json"))
             .ok()
@@ -6050,6 +6762,7 @@ impl PluginManager {
         self.plugins.push(Plugin {
             manifest,
             dir,
+            source_file,
             state: PluginState::Loaded,
             runtime: Runtime::None,
             strikes: 0,
@@ -6067,8 +6780,9 @@ impl PluginManager {
                 // Stage the running code for transactional
                 // reload rollback (subprocess only; native
                 // cannot reload). Copy is code+config, no data/.
-                if self.plugins[idx].manifest.runtime_kind
-                    == "subprocess"
+                if matches!(
+                    self.plugins[idx].manifest.runtime_kind.as_str(),
+                    "subprocess" | "wasm")
                 {
                     static STAGE_SEQ: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
@@ -6076,16 +6790,45 @@ impl PluginManager {
                         "velors-plugin-stage-{}-{}-{}", id,
                         std::process::id(),
                         STAGE_SEQ.fetch_add(1, Ordering::SeqCst)));
-                    let src = self.plugins[idx].dir.clone();
-                    if copy_plugin_dir(&src, &stage).is_ok() {
+                    let staged = match &self.plugins[idx]
+                        .source_file
+                    {
+                        // Single file: stage the file itself;
+                        // the data folder (config/kv/files)
+                        // is shared with the running plugin.
+                        Some(source) => {
+                            let name = source.file_name()
+                                .map(|n| n.to_os_string())
+                                .unwrap_or_default();
+                            std::fs::create_dir_all(&stage)
+                                .and_then(|()| {
+                                    std::fs::copy(
+                                        source,
+                                        stage.join(&name))
+                                })
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        }
+                        None => {
+                            let src = self.plugins[idx]
+                                .dir.clone();
+                            copy_plugin_dir(&src, &stage)
+                        }
+                    };
+                    if staged.is_ok() {
                         self.plugins[idx].rollback_dir = Some(stage);
                     }
                 }
                 let p = &self.plugins[idx];
                 log_line(format!(
-                    "[plugins] loaded {} v{} ({}, {})",
+                    "[plugins] loaded {} v{} ({}, {}{})",
                     p.manifest.name, p.manifest.version,
-                    p.manifest.runtime_kind, p.manifest.entry));
+                    p.manifest.runtime_kind, p.manifest.entry,
+                    if p.source_file.is_some() {
+                        ", single file"
+                    } else {
+                        ""
+                    }));
                 self.fire_after("plugin.load", json!({"plugin": id}));
             }
             Err(e) => {
@@ -6099,16 +6842,23 @@ impl PluginManager {
     /// Spawn/load the runtime and run the hello/on_load handshake.
     /// Returns the registration JSON {listeners:[...], commands:[...]}.
     fn start_runtime(&mut self, idx: usize) -> Result<Json, String> {
-        let (kind, manifest, dir) = {
+        let (kind, manifest, dir, source_file) = {
             let p = &self.plugins[idx];
-            (p.manifest.runtime_kind.clone(), p.manifest.clone(), p.dir.clone())
+            (p.manifest.runtime_kind.clone(), p.manifest.clone(),
+             p.dir.clone(), p.source_file.clone())
         };
         if kind == "wasm" {
-            return Err(format!(
-                "plugin {}: WASM transport is not implemented yet \
-                 (manifest/entry recognised; feasibility + spike \
-                 criteria in docs/PLUGINS.md) — use subprocess \
-                 (desktop) or native Rust for now", manifest.id));
+            // Entry is the single file itself (absolute) or a
+            // folder-relative .wasm; dir.join handles both.
+            let path = dir.join(&manifest.entry);
+            let wasm = crate::plugin_wasm::WasmPlugin::load(
+                &manifest.id, &path, manifest.wasm_memory_mb)?;
+            self.plugins[idx].runtime =
+                Runtime::Wasm(Box::new(wasm));
+            let reg = self.wasm_call_json(
+                idx, "on_load", &[],
+                manifest.deadline_ms.max(1000))?;
+            return Ok(reg);
         }
         if kind == "native" {
             let (native, _) = load_native(&manifest, &dir)?;
@@ -6118,7 +6868,8 @@ impl PluginManager {
                 manifest.deadline_ms.max(1000))?;
             return Ok(reg);
         }
-        let proc = spawn_subprocess(&manifest, &dir)?;
+        let proc = spawn_subprocess(
+            &manifest, &dir, source_file.as_deref())?;
         self.plugins[idx].runtime = Runtime::Subprocess(Box::new(proc));
         let hello = json!({
             "api": PLUGIN_API_VERSION,
@@ -6127,6 +6878,10 @@ impl PluginManager {
                 "version": manifest.version,
                 "dir": dir.to_string_lossy(),
                 "data_dir": dir.join("data").to_string_lossy(),
+                "config_path": dir.join("config.toml")
+                    .to_string_lossy(),
+                "source_file": source_file.as_ref()
+                    .map(|f| f.to_string_lossy().to_string()),
                 "config": self.plugins[idx].config.clone(),
             },
             "server": self.snapshot_server.clone(),
@@ -6550,7 +7305,11 @@ impl PluginManager {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
         }
-        if matches!(self.plugins[idx].runtime, Runtime::Subprocess(_)) {
+        if matches!(self.plugins[idx].runtime,
+                    Runtime::Subprocess(_) | Runtime::Wasm(_))
+        {
+            // WASM: dropping the instance is a real unload
+            // (unlike native); re-enable re-instantiates.
             self.plugins[idx].runtime = Runtime::None;
         }
         log_line(format!("[plugins] disabled {}", id));
@@ -6600,21 +7359,86 @@ impl PluginManager {
                 };
                 let kind = self.plugins[idx].manifest.runtime_kind.clone();
                 if kind == "native" {
+                    // The library cannot be unloaded, so new
+                    // native code needs a restart — but reload
+                    // still does the parts that can apply now:
+                    // re-read the embedded descriptor/manifest,
+                    // merge new default config keys + default
+                    // files into the data folder, refresh the
+                    // cached config, and cycle disable/enable
+                    // when the plugin is running.
+                    let dir = self.plugins[idx].dir.clone();
+                    let source = self.plugins[idx]
+                        .source_file.clone();
+                    let fresh = match &source {
+                        Some(file) => parse_single_file_plugin(
+                            file, &self.plugins_dir(),
+                            SingleFileKind::Native)
+                            .map(|found| found.manifest),
+                        None => parse_manifest(&dir),
+                    };
+                    match fresh {
+                        Ok(manifest) if manifest.id == id => {
+                            materialize_plugin_data(
+                                &manifest, &dir,
+                                source.as_deref());
+                        }
+                        Ok(manifest) => return format!(
+                            "reload {} aborted: descriptor id \
+                             changed to {} (restart to apply)",
+                            id, manifest.id),
+                        Err(e) => return format!(
+                            "reload {} aborted, old version \
+                             still running: {}", id, e),
+                    }
+                    if let Some(i) = self.plugin_index(id) {
+                        self.plugins[i].config = read_toml_json(
+                            &dir.join("config.toml"));
+                    }
+                    let was_enabled = self.plugins[idx].state
+                        == PluginState::Enabled;
+                    if was_enabled {
+                        let _ = self.disable(id);
+                        if let Err(e) = self.enable(id) {
+                            return format!(
+                                "reload {}: config refreshed but \
+                                 re-enable failed: {}", id, e);
+                        }
+                    }
+                    self.fire_after("plugin.reload",
+                        json!({"plugin": id,
+                               "rolled_back": false}));
                     return format!(
-                        "{} is a native plugin: reload needs a server \
-                         restart (library cannot be unloaded)", id);
-                }
-                if kind == "wasm" {
-                    return format!(
-                        "{} is a WASM plugin: no WASM transport yet, \
-                         nothing to reload", id);
+                        "{} config/data refreshed and {} ; new \
+                         native code still needs a server restart \
+                         (library cannot be unloaded)",
+                        id,
+                        if was_enabled {
+                            "plugin cycled disable/enable"
+                        } else {
+                            "plugin left in its current state"
+                        });
                 }
                 let dir = self.plugins[idx].dir.clone();
+                let source_file = self.plugins[idx]
+                    .source_file.clone();
                 let old_manifest = self.plugins[idx].manifest.clone();
                 let old_stats = self.plugins[idx].stats;
                 // 1) Validate the new manifest first — a typo
-                //    must not take the running plugin down.
-                let new_manifest = match parse_manifest(&dir) {
+                //    must not take the running plugin down. A
+                //    single-file plugin re-reads its embedded
+                //    descriptor/header from the file itself.
+                let new_manifest = match &source_file {
+                    Some(file) => {
+                        let kind = single_file_kind(file)
+                            .unwrap_or(SingleFileKind::Binary);
+                        parse_single_file_plugin(
+                            file, &self.plugins_dir(), kind)
+                            .map(|found| found.manifest)
+                    }
+                    None => parse_manifest(&dir),
+                };
+                let new_manifest = match new_manifest {
                     Ok(m) => m,
                     Err(e) => return format!(
                         "reload {} aborted, old version still \
@@ -6632,7 +7456,8 @@ impl PluginManager {
                          running: api {:?} does not accept host {}",
                         id, new_manifest.api, PLUGIN_API_VERSION);
                 }
-                if new_manifest.runtime_kind != "subprocess" {
+                if !matches!(new_manifest.runtime_kind.as_str(),
+                             "subprocess" | "wasm") {
                     return format!(
                         "reload {} aborted, old version still \
                          running: runtime kind changed to {} \
@@ -6651,11 +7476,21 @@ impl PluginManager {
                 //    (files on disk are already the new code).
                 let backup = self.plugins[idx].rollback_dir.take()
                     .unwrap_or_default();
+                let staged_file = source_file.as_ref().map(|file| {
+                    backup.join(file.file_name()
+                        .map(|n| n.to_os_string())
+                        .unwrap_or_default())
+                });
                 let staged = !backup.as_os_str().is_empty()
-                    && backup.join(&old_manifest.entry).exists();
+                    && match &staged_file {
+                        Some(file) => file.exists(),
+                        None => backup
+                            .join(&old_manifest.entry).exists(),
+                    };
                 // 3) Swap.
                 self.remove_plugin_entry(id);
-                self.load_one(new_manifest, dir.clone());
+                self.load_one(new_manifest, dir.clone(),
+                              source_file.clone());
                 let new_ok = self.plugin_index(id)
                     .map(|i| self.plugins[i].state != PluginState::Failed)
                     .unwrap_or(false)
@@ -6678,12 +7513,41 @@ impl PluginManager {
                 //    config/KV/data_dir point at the real folder.
                 self.remove_plugin_entry(id);
                 if staged {
-                    self.load_one(old_manifest, backup.clone());
+                    // Folder: run from the staged folder, then
+                    // point dir back at the real folder.
+                    // Single file: run the staged file copy
+                    // against the real data folder, then point
+                    // source_file/entry back at the real file
+                    // (the broken new file stays on disk).
+                    let mut rollback_manifest = old_manifest;
+                    let (rollback_dir_arg, rollback_source) =
+                        match &staged_file {
+                            Some(file) => {
+                                rollback_manifest.entry = file
+                                    .to_string_lossy().to_string();
+                                (dir.clone(),
+                                 Some(file.clone()))
+                            }
+                            None => (backup.clone(), None),
+                        };
+                    self.load_one(rollback_manifest,
+                                  rollback_dir_arg,
+                                  rollback_source);
                     match self.enable(id) {
                         Ok(()) => {
                             if let Some(i) = self.plugin_index(id) {
                                 self.plugins[i].stats = old_stats;
                                 self.plugins[i].dir = dir.clone();
+                                if let Some(file) = &source_file {
+                                    self.plugins[i].source_file =
+                                        Some(file.clone());
+                                    self.plugins[i]
+                                        .manifest.entry = file
+                                        .to_string_lossy()
+                                        .to_string();
+                                    self.plugins[i].rollback_dir =
+                                        Some(backup.clone());
+                                }
                                 self.plugins[i].fingerprint =
                                     plugin_fingerprint(
                                         &dir,
@@ -6739,7 +7603,8 @@ impl PluginManager {
         let changed: Vec<String> = self.plugins.iter()
             .filter(|p| {
                 p.state == PluginState::Enabled
-                    && p.manifest.runtime_kind == "subprocess"
+                    && matches!(p.manifest.runtime_kind.as_str(),
+                                "subprocess" | "wasm")
                     && plugin_fingerprint(&p.dir, &p.manifest.entry)
                         != p.fingerprint
             })
@@ -6749,24 +7614,20 @@ impl PluginManager {
     }
 
     fn load_all_new(&mut self) {
+        // Newly dropped plugins of every form (folder,
+        // single native/script/binary file); archives are
+        // refused by discovery with a log line.
         let dir = self.plugins_dir();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten()
-                .map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            paths.sort();
-            for path in paths {
-                if !path.join("velors-plugin.toml").exists() {
-                    continue;
-                }
-                if let Ok(m) = parse_manifest(&path) {
-                    if self.plugin_index(&m.id).is_none()
-                        && api_compatible(&m.api)
-                    {
-                        let id = m.id.clone();
-                        self.load_one(m, path);
-                        let _ = self.enable(&id);
-                    }
-                }
+        let known: HashSet<String> = self.plugins.iter()
+            .map(|p| p.manifest.id.clone()).collect();
+        for found in discover_plugins_excluding(&dir, &known) {
+            if self.plugin_index(&found.manifest.id).is_none()
+                && api_compatible(&found.manifest.api)
+            {
+                let id = found.manifest.id.clone();
+                self.load_one(found.manifest, found.dir,
+                              found.source_file);
+                let _ = self.enable(&id);
             }
         }
     }
@@ -6789,6 +7650,11 @@ impl PluginManager {
                 let deadline =
                     self.plugins[idx].manifest.deadline_ms.max(1000);
                 self.native_call_void(idx, what, deadline)
+            }
+            Runtime::Wasm(_) => {
+                let deadline =
+                    self.plugins[idx].manifest.deadline_ms.max(1000);
+                self.wasm_call_void(idx, what, deadline)
             }
             Runtime::None => Ok(()),
         }
@@ -7143,6 +8009,122 @@ impl PluginManager {
         Ok(())
     }
 
+    // -- wasm calls --------------------------------------------------------
+    //
+    // Same accounting shape as native (deadline recorded, overrun
+    // discarded + struck by the caller), plus the guest itself
+    // is fuel-capped inside plugin_wasm, so a hung handler traps
+    // instead of freezing the tick. The manager/plugin
+    // thread-locals are saved and restored (not cleared) so a
+    // service call into another plugin cannot strip the outer
+    // handler's host-call context.
+
+    fn with_wasm_context<R>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&mut crate::plugin_wasm::WasmPlugin) -> R,
+    ) -> Option<R> {
+        let plugin_id = self.plugins[idx].manifest.id.clone();
+        let prev_manager = CURRENT_MANAGER.with(|c| c.get());
+        let prev_plugin =
+            CURRENT_PLUGIN.with(|p| p.borrow().clone());
+        CURRENT_MANAGER
+            .with(|c| c.set(self as *mut PluginManager));
+        CURRENT_PLUGIN.with(|p| *p.borrow_mut() = plugin_id);
+        let out = match &mut self.plugins[idx].runtime {
+            Runtime::Wasm(wasm) => Some(f(wasm)),
+            _ => None,
+        };
+        CURRENT_MANAGER.with(|c| c.set(prev_manager));
+        CURRENT_PLUGIN.with(|p| *p.borrow_mut() = prev_plugin);
+        out
+    }
+
+    fn wasm_record(
+        &mut self,
+        plugin_id: &str,
+        what: &str,
+        elapsed: Duration,
+        deadline_ms: u64,
+    ) -> Result<(), String> {
+        let over = match self.plugin_index(plugin_id) {
+            Some(idx) => self.plugins[idx]
+                .stats.record(elapsed, deadline_ms),
+            None => elapsed > Duration::from_millis(deadline_ms),
+        };
+        if over {
+            return Err(format!(
+                "wasm handler {} exceeded deadline ({} ms > {} ms)",
+                what, elapsed.as_millis(), deadline_ms));
+        }
+        Ok(())
+    }
+
+    fn wasm_call_json(
+        &mut self,
+        idx: usize,
+        what: &str,
+        args: &[&str],
+        deadline_ms: u64,
+    ) -> Result<Json, String> {
+        let plugin_id = self.plugins[idx].manifest.id.clone();
+        let started = Instant::now();
+        let result = self.with_wasm_context(idx, |wasm| {
+            wasm.call_json(what, args, deadline_ms)
+        }).unwrap_or_else(|| Err("plugin not running".into()));
+        let elapsed = started.elapsed();
+        if result.is_ok() {
+            self.wasm_record(&plugin_id, what, elapsed, deadline_ms)?;
+        } else if let Some(i) = self.plugin_index(&plugin_id) {
+            self.plugins[i].stats.record(elapsed, deadline_ms);
+        }
+        result
+    }
+
+    fn wasm_call_void(
+        &mut self,
+        idx: usize,
+        what: &str,
+        deadline_ms: u64,
+    ) -> Result<(), String> {
+        let plugin_id = self.plugins[idx].manifest.id.clone();
+        let started = Instant::now();
+        let result = self.with_wasm_context(idx, |wasm| {
+            wasm.call_void(what, deadline_ms)
+        }).unwrap_or_else(|| Err("plugin not running".into()));
+        let elapsed = started.elapsed();
+        if result.is_ok() {
+            self.wasm_record(
+                &plugin_id, &format!("lifecycle.{}", what),
+                elapsed, deadline_ms)?;
+        } else if let Some(i) = self.plugin_index(&plugin_id) {
+            self.plugins[i].stats.record(elapsed, deadline_ms);
+        }
+        result
+    }
+
+    fn wasm_call_task(
+        &mut self,
+        idx: usize,
+        task_id: u64,
+        name: &str,
+    ) -> Result<(), String> {
+        let plugin_id = self.plugins[idx].manifest.id.clone();
+        let deadline_ms = self.plugins[idx].manifest.deadline_ms;
+        let started = Instant::now();
+        let result = self.with_wasm_context(idx, |wasm| {
+            wasm.call_task(task_id, name, deadline_ms)
+        }).unwrap_or_else(|| Err("plugin not running".into()));
+        let elapsed = started.elapsed();
+        if result.is_ok() {
+            self.wasm_record(
+                &plugin_id, "task", elapsed, deadline_ms)?;
+        } else if let Some(i) = self.plugin_index(&plugin_id) {
+            self.plugins[i].stats.record(elapsed, deadline_ms);
+        }
+        result
+    }
+
     // -- events ------------------------------------------------------------
 
     /// `event` must already be normalised (all callers
@@ -7245,6 +8227,9 @@ impl PluginManager {
                 Runtime::Native(_) => self.native_call_json(
                     idx, "event",
                     &[event, "before", &data.to_string()], deadline),
+                Runtime::Wasm(_) => self.wasm_call_json(
+                    idx, "event",
+                    &[event, "before", &data.to_string()], deadline),
                 Runtime::None => continue,
             };
             match result {
@@ -7343,6 +8328,16 @@ impl PluginManager {
                         self.strike(&listener.plugin_id, &e);
                     }
                 }
+                Runtime::Wasm(_) => {
+                    let deadline =
+                        self.plugins[idx].manifest.deadline_ms;
+                    if let Err(e) = self.wasm_call_json(
+                        idx, "event",
+                        &[event, "after", &data.to_string()], deadline)
+                    {
+                        self.strike(&listener.plugin_id, &e);
+                    }
+                }
                 Runtime::None => {}
             }
         }
@@ -7394,6 +8389,16 @@ impl PluginManager {
                         self.strike(plugin_id, &e);
                     }
                 }
+                Runtime::Wasm(_) => {
+                    let deadline =
+                        self.plugins[idx].manifest.deadline_ms;
+                    if let Err(e) = self.wasm_call_json(
+                        idx, "event",
+                        &[event, "after", &data.to_string()], deadline)
+                    {
+                        self.strike(plugin_id, &e);
+                    }
+                }
                 Runtime::None => {}
             }
         }
@@ -7416,6 +8421,14 @@ impl PluginManager {
                         let deadline = self.plugins[idx]
                             .manifest.deadline_ms;
                         let _ = self.native_call_json(
+                            idx, "event",
+                            &[event, "after", &data.to_string()],
+                            deadline);
+                    }
+                    Runtime::Wasm(_) => {
+                        let deadline = self.plugins[idx]
+                            .manifest.deadline_ms;
+                        let _ = self.wasm_call_json(
                             idx, "event",
                             &[event, "after", &data.to_string()],
                             deadline);
@@ -8008,6 +9021,11 @@ impl PluginManager {
                 &[&spec.name, &native_sender.to_string(),
                   &Json::Array(args.iter().map(|a| json!(a)).collect())
                       .to_string()], deadline),
+            Runtime::Wasm(_) => self.wasm_call_json(
+                idx, "command",
+                &[&spec.name, &native_sender.to_string(),
+                  &Json::Array(args.iter().map(|a| json!(a)).collect())
+                      .to_string()], deadline),
             Runtime::None => Err("plugin not running".into()),
         };
         let result = match result {
@@ -8150,6 +9168,11 @@ impl PluginManager {
             }
             Runtime::Native(_) => {
                 if let Err(e) = self.native_call_task(idx, task_id, name) {
+                    self.strike(plugin_id, &e);
+                }
+            }
+            Runtime::Wasm(_) => {
+                if let Err(e) = self.wasm_call_task(idx, task_id, name) {
                     self.strike(plugin_id, &e);
                 }
             }
@@ -9055,6 +10078,28 @@ impl PluginManager {
         }
         if !out.starts_with(&base) {
             return Err("permission_denied: path escapes                         plugin data dir".into());
+        }
+        // Symlink escape: every existing component below the
+        // plugin folder (data/ itself included) must be a real
+        // folder/file, never a link out of the plugin folder.
+        let root = &self.plugins[idx].dir;
+        let mut current = root.clone();
+        if let Ok(rel_path) = out.strip_prefix(root) {
+            for part in rel_path.components() {
+                current.push(part.as_os_str());
+                if let Ok(meta) =
+                    std::fs::symlink_metadata(&current)
+                {
+                    if velors_core::no_follow::is_link(&meta) {
+                        return Err(format!(
+                            "permission_denied: {} is a link \
+                             inside the plugin data folder",
+                            rel));
+                    }
+                } else {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -10681,6 +11726,31 @@ impl PluginManager {
                            "source": plugin_id}));
                 Ok(json!({"ok": true}))
             }
+            "plugin.info" => {
+                let idx = self.plugin_index(plugin_id)
+                    .ok_or("unknown plugin")?;
+                let p = &self.plugins[idx];
+                Ok(json!({
+                    "id": p.manifest.id,
+                    "name": p.manifest.name,
+                    "version": p.manifest.version,
+                    "runtime": p.manifest.runtime_kind,
+                    "form": if p.source_file.is_some() {
+                        "single-file"
+                    } else {
+                        "folder"
+                    },
+                    "file": p.source_file.as_ref()
+                        .map(|f| f.to_string_lossy().to_string()),
+                    "dir": p.dir.to_string_lossy(),
+                    "data_dir": p.dir.join("data")
+                        .to_string_lossy(),
+                    "config_path": p.dir.join("config.toml")
+                        .to_string_lossy(),
+                    "state": format!("{:?}", p.state)
+                        .to_lowercase(),
+                }))
+            }
             "config.get" => {
                 let idx = self.plugin_index(plugin_id)
                     .ok_or("unknown plugin")?;
@@ -10790,9 +11860,19 @@ impl PluginManager {
                 if !meta.is_file() || meta.len() > 262_144 {
                     return Err("invalid_argument: files.read                                 needs a file of at most 262144                                 bytes".into());
                 }
-                let content = std::fs::read_to_string(&path)
+                let mut read_options =
+                    std::fs::OpenOptions::new();
+                read_options.read(true);
+                let content = velors_core::no_follow::open(
+                        &read_options, &path)
+                    .and_then(|mut f| {
+                        use std::io::Read;
+                        let mut text = String::new();
+                        f.read_to_string(&mut text).map(|_| text)
+                    })
                     .map_err(|e| format!(
-                        "invalid_argument: files.read {} is                          not UTF-8 text: {}", rel, e))?;
+                        "invalid_argument: files.read {} is \
+                         not UTF-8 text: {}", rel, e))?;
                 Ok(json!({"path": rel, "content": content}))
             }
             "files.write" => {
@@ -10805,13 +11885,21 @@ impl PluginManager {
                     return Err("invalid_argument: files.write                                 content over 262144 bytes".into());
                 }
                 let path = self.plugin_data_path(plugin_id, &rel)?;
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e|
-                        format!("io_error: files.write {}: {}",
-                                rel, e))?;
-                }
-                std::fs::write(&path, content).map_err(|e|
-                    format!("io_error: files.write {}: {}", rel, e))?;
+                let idx = self.plugin_index(plugin_id)
+                    .ok_or("unknown plugin")?;
+                let root = self.plugins[idx].dir.clone();
+                let parent_parts: Vec<&str> =
+                    rel.split('/').collect();
+                let mut parts: Vec<&str> = vec!["data"];
+                parts.extend(
+                    &parent_parts[..parent_parts.len() - 1]);
+                ensure_dir_below(&root, &parts).map_err(|e|
+                    format!("io_error: files.write {}: {}",
+                            rel, e))?;
+                velors_core::no_follow::write_in(
+                    &path, content.as_bytes(), false, &root)
+                    .map_err(|e| format!(
+                        "io_error: files.write {}: {}", rel, e))?;
                 Ok(json!({"ok": true, "path": rel,
                           "bytes": content.len()}))
             }
@@ -11080,6 +12168,12 @@ impl PluginManager {
                                "caller": plugin_id}),
                         deadline),
                     Runtime::Native(_) => self.native_call_json(
+                        idx, "service",
+                        &[&method,
+                          &args.get("payload").cloned()
+                              .unwrap_or(json!(null)).to_string(),
+                          plugin_id], deadline),
+                    Runtime::Wasm(_) => self.wasm_call_json(
                         idx, "service",
                         &[&method,
                           &args.get("payload").cloned()
@@ -13759,7 +14853,9 @@ impl PluginManager {
                              listeners: {}, commands: {}, tasks: {}\n\
                              deadline: {} ms, handler calls: {}, \
                              avg: {} us, max: {} us, overruns: {}, \
-                             strikes: {}/{}\ncapabilities: {}{}",
+                             strikes: {}/{}\ncapabilities: {}\n\
+                             form: {}\nfile: {}\n\
+                             data folder: {}\nconfig: {}{}",
                             p.manifest.name, p.manifest.version,
                             p.manifest.runtime_kind,
                             if p.manifest.authors.is_empty() {
@@ -13784,6 +14880,18 @@ impl PluginManager {
                                 None => "legacy unrestricted \
                                          (no [capabilities])".into(),
                             },
+                            if p.source_file.is_some() {
+                                "single file"
+                            } else {
+                                "folder"
+                            },
+                            p.source_file.as_ref()
+                                .map(|f| f.display().to_string())
+                                .unwrap_or_else(|| p.dir
+                                    .join("velors-plugin.toml")
+                                    .display().to_string()),
+                            p.dir.display(),
+                            p.dir.join("config.toml").display(),
                             if p.last_error.is_empty() {
                                 String::new()
                             } else {
@@ -14256,6 +15364,259 @@ pub fn parse_typed_args(
     Ok(Json::Object(out))
 }
 
+/// Embedded script SDKs, materialised into a single-file
+/// script plugin's data folder so the one dropped file can
+/// `from velors import Plugin` / `require 'Velors.php'`
+/// without a bundled SDK copy beside it.
+const PYTHON_PLUGIN_SDK: &str =
+    include_str!("../sdk/python/velors.py");
+const PHP_PLUGIN_SDK: &str =
+    include_str!("../sdk/php/Velors.php");
+
+/// Create/refresh a plugin's folder on load, for every plugin
+/// form: the folder itself, `data/`, `config.toml` (embedded
+/// default first, folder `config.default.toml` second, stub
+/// last; an existing user config is never overwritten — new
+/// default keys are merged in with a `config.toml.bak`
+/// backup), declared `default_files` (extracted only when
+/// missing), and the script SDK copy for single-file
+/// Python/PHP plugins. All writes are no-follow inside the
+/// plugin folder: a planted link cannot redirect them out.
+fn materialize_plugin_data(
+    manifest: &Manifest,
+    dir: &Path,
+    source_file: Option<&Path>,
+) {
+    let id = &manifest.id;
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log_line(format!(
+            "[plugins] [!] {}: cannot create plugin folder {}: {}",
+            id, dir.display(), e));
+        return;
+    }
+    let data_dir = dir.join("data");
+    if std::fs::symlink_metadata(&data_dir)
+        .map(|m| velors_core::no_follow::is_link(&m))
+        .unwrap_or(false)
+    {
+        log_line(format!(
+            "[plugins] [!] {}: {} is a link — refusing to use \
+             it as the plugin data folder (kv/files writes \
+             will fail until it is a real folder)",
+            id, data_dir.display()));
+    } else {
+        let _ = std::fs::create_dir_all(&data_dir);
+    }
+    // Default config text: embedded descriptor/header/manifest
+    // default wins; a folder plugin's config.default.toml is
+    // the legacy spelling of the same thing.
+    let default_config: Option<String> =
+        manifest.default_config.clone().or_else(|| {
+            let default = dir.join("config.default.toml");
+            let mut read_options = std::fs::OpenOptions::new();
+            read_options.read(true);
+            velors_core::no_follow::open(&read_options, &default)
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut text = String::new();
+                    f.read_to_string(&mut text).map(|_| text)
+                })
+                .ok()
+        });
+    let config_path = dir.join("config.toml");
+    let config_meta = std::fs::symlink_metadata(&config_path);
+    let config_missing = match &config_meta {
+        Err(_) => true,
+        // A dangling link at config.toml is replaced, never
+        // written through (the pre-existing folder behaviour).
+        Ok(meta) => velors_core::no_follow::is_link(meta)
+            && !config_path.exists(),
+    };
+    if config_missing {
+        let text = default_config.clone().unwrap_or_else(|| {
+            format!("# {} configuration (velors plugin)\n", id)
+        });
+        if let Err(e) = velors_core::no_follow::write_in(
+            &config_path, text.as_bytes(), false, dir)
+        {
+            log_line(format!(
+                "[plugins] [!] {}: cannot write {}: {}",
+                id, config_path.display(), e));
+        }
+    } else if let Some(default_text) = &default_config {
+        merge_config_defaults(id, dir, default_text);
+    }
+    // Declared default files: extract only when missing, an
+    // existing file (user-edited or from an older version) is
+    // never overwritten.
+    for (rel, bytes) in &manifest.default_files {
+        let target = dir.join(rel);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let parent_parts: Vec<&str> = rel.split('/')
+            .collect::<Vec<_>>();
+        let parent_parts = &parent_parts[..parent_parts.len() - 1];
+        if let Err(e) = ensure_dir_below(dir, parent_parts) {
+            log_line(format!(
+                "[plugins] [!] {}: default file {}: {}",
+                id, rel, e));
+            continue;
+        }
+        if let Err(e) = velors_core::no_follow::write_in(
+            &target, bytes, false, dir)
+        {
+            log_line(format!(
+                "[plugins] [!] {}: cannot extract default \
+                 file {}: {}", id, rel, e));
+        }
+    }
+    // Single-file Python/PHP: drop the SDK into the data
+    // folder (the subprocess cwd / PYTHONPATH / include_path
+    // point there). A server-managed copy is refreshed when
+    // the SDK changes; a file the user replaced with their
+    // own is left alone.
+    if let Some(source) = source_file {
+        let sdk = match file_ext_lower(source).as_str() {
+            "py" => Some(("velors.py", PYTHON_PLUGIN_SDK)),
+            "php" => Some(("Velors.php", PHP_PLUGIN_SDK)),
+            _ => None,
+        };
+        if let Some((name, sdk_text)) = sdk {
+            let target = dir.join(name);
+            let existing = std::fs::read_to_string(&target).ok();
+            let write = match &existing {
+                None => true,
+                Some(text) => text != sdk_text
+                    && text.contains("velors Plugin SDK"),
+            };
+            if write {
+                let _ = velors_core::no_follow::write_in(
+                    &target, sdk_text.as_bytes(), false, dir);
+            }
+        }
+    }
+}
+
+/// Create `root/<parts...>` folder by folder, refusing to
+/// descend through a link or a non-folder: default-file
+/// extraction and `files.write` must stay inside the plugin
+/// folder even when a link was planted in it.
+fn ensure_dir_below(root: &Path, parts: &[&str])
+    -> Result<PathBuf, String>
+{
+    let mut current = root.to_path_buf();
+    for part in parts {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if velors_core::no_follow::is_link(&meta) {
+                    return Err(format!(
+                        "{} is a link, refusing to descend",
+                        current.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "{} is not a folder", current.display()));
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&current).map_err(|e| {
+                    format!("create {}: {}", current.display(), e)
+                })?;
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Plugin update path for config: keys the new default has
+/// that the user's `config.toml` does not are merged in
+/// (recursively for tables); every user value wins. The
+/// pre-merge file is kept as `config.toml.bak`. A user config
+/// that does not parse is left exactly as it is.
+fn merge_config_defaults(id: &str, dir: &Path, default_text: &str) {
+    let config_path = dir.join("config.toml");
+    let mut read_options = std::fs::OpenOptions::new();
+    read_options.read(true);
+    let user_text = match velors_core::no_follow::open(
+        &read_options, &config_path)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut text = String::new();
+            f.read_to_string(&mut text).map(|_| text)
+        }) {
+        Ok(text) => text,
+        Err(e) => {
+            log_line(format!(
+                "[plugins] [!] {}: cannot read {} for config \
+                 merge: {}", id, config_path.display(), e));
+            return;
+        }
+    };
+    let (Ok(mut user), Ok(default)) = (
+        user_text.parse::<toml::Value>(),
+        default_text.parse::<toml::Value>(),
+    ) else {
+        log_line(format!(
+            "[plugins] [!] {}: config.toml does not parse — \
+             leaving it untouched (new default keys not \
+             merged)", id));
+        return;
+    };
+    fn fill(user: &mut toml::map::Map<String, toml::Value>,
+            default: &toml::map::Map<String, toml::Value>)
+        -> bool
+    {
+        let mut changed = false;
+        for (key, value) in default {
+            match user.get_mut(key) {
+                None => {
+                    user.insert(key.clone(), value.clone());
+                    changed = true;
+                }
+                Some(toml::Value::Table(user_table)) => {
+                    if let toml::Value::Table(default_table) = value {
+                        changed |= fill(user_table, default_table);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        changed
+    }
+    let changed = match (&mut user, &default) {
+        (toml::Value::Table(user_table),
+         toml::Value::Table(default_table)) =>
+            fill(user_table, default_table),
+        _ => false,
+    };
+    if !changed {
+        return;
+    }
+    let backup = dir.join("config.toml.bak");
+    let _ = velors_core::no_follow::write_in(
+        &backup, user_text.as_bytes(), false, dir);
+    match toml::to_string(&user) {
+        Ok(merged) if !merged.is_empty() => {
+            match velors_core::no_follow::write_in(
+                &config_path, merged.as_bytes(), false, dir)
+            {
+                Ok(()) => log_line(format!(
+                    "[plugins] {}: merged new default config \
+                     keys into config.toml (previous file kept \
+                     as config.toml.bak)", id)),
+                Err(e) => log_line(format!(
+                    "[plugins] [!] {}: config merge write \
+                     failed: {}", id, e)),
+            }
+        }
+        _ => log_line(format!(
+            "[plugins] [!] {}: config merge could not \
+             serialise — config.toml untouched", id)),
+    }
+}
+
 /// Manifest+entry fingerprint (mtime+size) for reload_changed.
 fn plugin_fingerprint(dir: &Path, entry: &str) -> String {
     let stamp = |path: PathBuf| {
@@ -14698,8 +16059,12 @@ children = ["demo.kit"]
                 commands: Vec::new(),
                 permissions: Vec::new(),
                 capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
             },
             dir: dir.clone(),
+            source_file: None,
             state: PluginState::Enabled,
             runtime: Runtime::None,
             strikes: 0,
@@ -15047,8 +16412,12 @@ children = ["demo.kit"]
                 // has_permission table), not this list.
                 permissions: Vec::new(),
                 capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
             },
             dir: dir.clone(),
+            source_file: None,
             state: PluginState::Enabled,
             runtime: Runtime::None,
             strikes: 0,
@@ -15135,8 +16504,12 @@ children = ["demo.kit"]
                 ],
                 permissions: Vec::new(),
                 capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
             },
             dir: dir.clone(),
+            source_file: None,
             state: PluginState::Enabled,
             runtime: Runtime::None,
             strikes: 0,
@@ -15826,7 +17199,7 @@ world_read = true
 "#).unwrap();
         let manifest = parse_manifest(&pdir).unwrap();
         mgr.plugins.push(Plugin {
-            manifest, dir: pdir, state: PluginState::Enabled,
+            manifest, dir: pdir, source_file: None, state: PluginState::Enabled,
             runtime: Runtime::None, strikes: 0, config: json!({}),
             kv: Default::default(), last_error: String::new(),
             stats: HandlerStats::default(), fingerprint: String::new(),
@@ -16183,7 +17556,7 @@ world_read = true
         watchdog.end(gen);
         watchdog.stop.store(true, Ordering::SeqCst);
         let support = platform_plugin_support();
-        assert_eq!(support["wasm"], false);
+        assert_eq!(support["wasm"], true);
         assert_eq!(support["api"], PLUGIN_API_VERSION);
         if !cfg!(target_os = "android") {
             assert_eq!(support["subprocess"], true);
@@ -17433,6 +18806,9 @@ entry = "main.py"
             commands: vec![],
             permissions: vec![],
             capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
         };
         let pkg = manifest.to_velors_package();
         assert_eq!(pkg.id(), "demo");
@@ -19063,8 +20439,12 @@ entry = "main.py"
                 commands: Vec::new(),
                 permissions: Vec::new(),
                 capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
             },
             dir: dir.clone(),
+            source_file: None,
             state: PluginState::Enabled,
             runtime: Runtime::None,
             strikes: 0,
@@ -20029,8 +21409,12 @@ entry = "main.py"
                 }],
                 permissions: Vec::new(),
                 capabilities: None,
+                default_config: None,
+                default_files: Vec::new(),
+                wasm_memory_mb: 64,
             },
             dir: dir.clone(),
+            source_file: None,
             state: PluginState::Enabled,
             runtime: Runtime::None,
             strikes: 0,
@@ -20296,7 +21680,7 @@ filesystem = "data"
         let manifest = parse_manifest(&pdir).unwrap();
         let mut mgr = PluginManager::new(dir.clone(), true);
         mgr.plugins.push(Plugin {
-            manifest, dir: pdir, state: PluginState::Enabled,
+            manifest, dir: pdir, source_file: None, state: PluginState::Enabled,
             runtime: Runtime::None, strikes: 0, config: json!({}),
             kv: Default::default(), last_error: String::new(),
             stats: HandlerStats::default(), fingerprint: String::new(),
@@ -20367,4 +21751,446 @@ filesystem = "data"
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // -- single-file plugins (lane A) ---------------------------
+
+    fn write_single_python(dir: &Path, version: &str,
+                           default_config: &str, greeting: &str)
+    {
+        let header = json!({
+            "id": "hello", "name": "Hello", "version": version,
+            "api": "0.1", "authors": ["test"],
+            "capabilities": ["chat.send", "config", "kv",
+                             "filesystem.data"],
+            "commands": [{"name": "hello",
+                          "description": "Say hello"}],
+            "default_config": default_config,
+            "default_files": {
+                "data/motd.txt": "welcome!\n",
+                "lang/fa.txt": "salam\n",
+            },
+        });
+        std::fs::write(dir.join("plugins").join("hello.py"),
+            format!(
+                "# velors-plugin: {}\n\
+                 from velors import Plugin, on, command\n\
+                 class Hello(Plugin):\n\
+                 \x20   def on_enable(self):\n\
+                 \x20       self.kv_set(\"enabled\", True)\n\
+                 \x20   @on(\"player.chat\")\n\
+                 \x20   def chat(self, e):\n\
+                 \x20       if e.message == \"ping\":\n\
+                 \x20           e.player.send_message(\"pong\")\n\
+                 \x20   @command(\"hello\", description=\"Say hello\")\n\
+                 \x20   def hello(self, sender, args):\n\
+                 \x20       return \"{} \" + sender.name\n\
+                 if __name__ == \"__main__\":\n\
+                 \x20   Hello().run()\n",
+                header, greeting)).unwrap();
+    }
+
+    #[test]
+    fn single_file_python_plugin_end_to_end() {
+        // One .py file in plugins/, nothing beside it: the
+        // data folder, config, default files and SDK copy are
+        // created on first load and the plugin runs.
+        let dir = temp_dir("single-py");
+        write_single_python(&dir, "1.0.0",
+            "greeting = \"salam\"\ncount = 3\n", "salam");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins.len(), 1);
+        assert_eq!(mgr.plugins[0].state, PluginState::Enabled);
+        assert!(mgr.plugins[0].source_file.is_some());
+        let data_folder = dir.join("plugins").join("hello");
+        let config = std::fs::read_to_string(
+            data_folder.join("config.toml")).unwrap();
+        assert!(config.contains("greeting = \"salam\""),
+            "config: {}", config);
+        assert_eq!(std::fs::read_to_string(
+            data_folder.join("data").join("motd.txt")).unwrap(),
+            "welcome!\n");
+        assert_eq!(std::fs::read_to_string(
+            data_folder.join("lang").join("fa.txt")).unwrap(),
+            "salam\n");
+        assert!(data_folder.join("velors.py").exists(),
+            "SDK materialised into the data folder");
+        // Command + listeners registered from the single file.
+        assert!(mgr.has_listeners("player.chat", "before"));
+        let msg = mgr.execute_plugin_command(
+            "hello", "hello",
+            json!({"id": 1, "name": "Steve", "op": false}),
+            vec![]).unwrap();
+        assert!(msg.contains("salam Steve"), "msg: {}", msg);
+        // Host calls point at the data folder.
+        let info = mgr.handle_host_call(
+            "hello", "plugin.info", &json!({})).unwrap();
+        assert_eq!(info["form"], "single-file");
+        assert!(info["file"].as_str().unwrap()
+            .ends_with("hello.py"));
+        assert!(info["data_dir"].as_str().unwrap()
+            .ends_with("hello/data")
+            || info["data_dir"].as_str().unwrap()
+                .ends_with("hello\\data"));
+        let cfg = mgr.handle_host_call(
+            "hello", "config.get", &json!({})).unwrap();
+        assert_eq!(cfg["greeting"], "salam");
+        assert_eq!(mgr.handle_host_call(
+            "hello", "files.read",
+            &json!({"path": "motd.txt"})).unwrap()["content"],
+            "welcome!\n");
+        assert_eq!(mgr.handle_host_call(
+            "hello", "kv.get",
+            &json!({"key": "enabled"})).unwrap()["value"], true);
+        // /plugins info shows file + data folder.
+        let info_text = mgr.plugins_command(&["info", "hello"]);
+        assert!(info_text.contains("single file"), "{}", info_text);
+        assert!(info_text.contains("hello.py"), "{}", info_text);
+        assert!(info_text.contains("data folder:"),
+            "{}", info_text);
+        // disable -> enable -> reload all work for single file.
+        mgr.disable("hello").unwrap();
+        assert!(!mgr.has_listeners("player.chat", "before"));
+        mgr.enable("hello").unwrap();
+        assert!(mgr.has_listeners("player.chat", "before"));
+        let out = mgr.reload(Some("hello"));
+        assert!(out.contains("reloaded"), "reload: {}", out);
+        mgr.disable("hello").unwrap();
+        drop(mgr);
+
+        // User edits config + a default file; the plugin is
+        // then updated (new version, new default key). The
+        // edits survive, the new key merges in, a backup of
+        // the pre-merge config is kept.
+        std::fs::write(data_folder.join("config.toml"),
+            "greeting = \"edited\"\ncount = 9\n").unwrap();
+        std::fs::write(
+            data_folder.join("data").join("motd.txt"),
+            "my motd\n").unwrap();
+        write_single_python(&dir, "1.1.0",
+            "greeting = \"salam\"\ncount = 3\n\
+             new_key = \"fresh\"\n[ui]\ncolor = \"green\"\n",
+            "salam");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins[0].state, PluginState::Enabled);
+        assert_eq!(mgr.plugins[0].manifest.version, "1.1.0");
+        let cfg = mgr.handle_host_call(
+            "hello", "config.get", &json!({})).unwrap();
+        assert_eq!(cfg["greeting"], "edited",
+            "user edit kept across update");
+        assert_eq!(cfg["count"], 9);
+        assert_eq!(cfg["new_key"], "fresh",
+            "new default key merged in");
+        assert_eq!(cfg["ui"]["color"], "green");
+        let backup = std::fs::read_to_string(
+            data_folder.join("config.toml.bak")).unwrap();
+        assert!(backup.contains("edited"),
+            "pre-merge backup: {}", backup);
+        assert_eq!(std::fs::read_to_string(
+            data_folder.join("data").join("motd.txt")).unwrap(),
+            "my motd\n", "default file never overwritten");
+        // Restart keeps the merged config as-is (no re-merge
+        // churn, no backup overwrite needed to prove here).
+        mgr.disable("hello").unwrap();
+        drop(mgr);
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        let cfg = mgr.handle_host_call(
+            "hello", "config.get", &json!({})).unwrap();
+        assert_eq!(cfg["greeting"], "edited");
+        assert_eq!(cfg["new_key"], "fresh");
+        mgr.disable("hello").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_reload_rolls_back_on_broken_update() {
+        let dir = temp_dir("single-reload");
+        write_single_python(&dir, "1.0.0",
+            "greeting = \"salam\"\n", "v1");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins[0].state, PluginState::Enabled);
+        // Broken update: valid header, crashing body.
+        let header = json!({
+            "id": "hello", "version": "2.0.0", "api": "0.1",
+            "capabilities": ["config", "kv"],
+        });
+        std::fs::write(dir.join("plugins").join("hello.py"),
+            format!("# velors-plugin: {}\nraise SystemExit(3)\n",
+                    header)).unwrap();
+        let out = mgr.reload(Some("hello"));
+        assert!(out.contains("rolled back"), "reload: {}", out);
+        let msg = mgr.execute_plugin_command(
+            "hello", "hello",
+            json!({"id": 1, "name": "Steve", "op": false}),
+            vec![]).unwrap();
+        assert!(msg.contains("v1 Steve"),
+            "old version still running: {}", msg);
+        // Fixed update reloads for real.
+        write_single_python(&dir, "2.0.1",
+            "greeting = \"salam\"\n", "v2");
+        let out = mgr.reload(Some("hello"));
+        assert!(out.contains("reloaded"), "reload: {}", out);
+        let msg = mgr.execute_plugin_command(
+            "hello", "hello",
+            json!({"id": 1, "name": "Steve", "op": false}),
+            vec![]).unwrap();
+        assert!(msg.contains("v2 Steve"), "msg: {}", msg);
+        mgr.disable("hello").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archives_refused_and_folder_plugin_still_loads() {
+        // zip/jar/phar are never plugins; stray files are
+        // ignored; the legacy folder form is untouched.
+        let dir = temp_dir("archives");
+        for name in ["a.zip", "b.jar", "c.phar", "d.tar.gz",
+                     "README.md", "permissions.json"] {
+            std::fs::write(dir.join("plugins").join(name),
+                b"not a plugin").unwrap();
+        }
+        let pdir = dir.join("plugins").join("legacy");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("velors-plugin.toml"), r#"
+id = "legacy"
+name = "Legacy"
+version = "1.0.0"
+api = "0.1"
+default_config = "greeting = \"hi\"\n"
+[default_files]
+"data/note.txt" = "from manifest\n"
+[runtime]
+kind = "wasm"
+entry = "main.wasm"
+"#).unwrap();
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins.len(), 1,
+            "only the folder plugin loads");
+        assert_eq!(mgr.plugins[0].manifest.id, "legacy");
+        assert!(mgr.plugins[0].source_file.is_none());
+        // Folder manifest embedded defaults materialise too.
+        assert!(std::fs::read_to_string(
+            pdir.join("config.toml")).unwrap()
+            .contains("greeting = \"hi\""));
+        assert_eq!(std::fs::read_to_string(
+            pdir.join("data").join("note.txt")).unwrap(),
+            "from manifest\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_wins_over_stray_data_folder_manifest() {
+        // plugins/hello/ is hello.py's data folder; a stray
+        // manifest inside it must not shadow the single file.
+        let dir = temp_dir("single-wins");
+        write_single_python(&dir, "1.0.0",
+            "greeting = \"salam\"\n", "salam");
+        let data_folder = dir.join("plugins").join("hello");
+        std::fs::create_dir_all(&data_folder).unwrap();
+        std::fs::write(data_folder.join("velors-plugin.toml"),
+            "id = \"hello\"\n[runtime]\nkind = \"wasm\"\n\
+             entry = \"main.wasm\"\n").unwrap();
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins.len(), 1);
+        assert!(mgr.plugins[0].source_file.is_some());
+        assert_eq!(mgr.plugins[0].state, PluginState::Enabled);
+        mgr.disable("hello").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn descriptor_forms_and_validation() {
+        let dir = temp_dir("descriptor");
+        // PHP header comment form.
+        let php = dir.join("plugins").join("web.php");
+        std::fs::write(&php,
+            "<?php\n// velors-plugin: {\"id\":\"web\",\
+             \"version\":\"2.0.0\",\"api\":\"0.1\",\
+             \"capabilities\":[\"config\"]}\n").unwrap();
+        let found = parse_single_file_plugin(
+            &php, &dir.join("plugins"), SingleFileKind::Script)
+            .unwrap();
+        assert_eq!(found.manifest.id, "web");
+        assert_eq!(found.manifest.version, "2.0.0");
+        assert_eq!(found.manifest.runtime_kind, "subprocess");
+        assert!(found.dir.ends_with("web"));
+        // Broken header JSON is an error, not silent defaults.
+        let bad = dir.join("plugins").join("bad.py");
+        std::fs::write(&bad,
+            "# velors-plugin: {not json}\n").unwrap();
+        assert!(parse_single_file_plugin(
+            &bad, &dir.join("plugins"), SingleFileKind::Script)
+            .is_err());
+        // No header: defaults from the file name.
+        let plain = dir.join("plugins").join("plain.py");
+        std::fs::write(&plain, "print('hi')\n").unwrap();
+        let found = parse_single_file_plugin(
+            &plain, &dir.join("plugins"), SingleFileKind::Script)
+            .unwrap();
+        assert_eq!(found.manifest.id, "plain");
+        assert!(found.manifest.capabilities.is_none());
+        // Binary-embedded marker (compiled Go form).
+        let bin = dir.join("plugins").join("gobin");
+        let mut bytes = b"\x7fELF fake binary ".to_vec();
+        bytes.extend_from_slice(
+            b"velors-plugin: {\"id\":\"gobin\",\
+              \"version\":\"3.0.0\",\"api\":\"0.1\",\
+              \"default_config\":\"x = 1\\n\"}\x00trailer");
+        std::fs::write(&bin, &bytes).unwrap();
+        let found = parse_single_file_plugin(
+            &bin, &dir.join("plugins"), SingleFileKind::Binary)
+            .unwrap();
+        assert_eq!(found.manifest.id, "gobin");
+        assert_eq!(found.manifest.version, "3.0.0");
+        assert_eq!(found.manifest.default_config.as_deref(),
+            Some("x = 1\n"));
+        // Native fallback id strips cargo's lib prefix.
+        assert_eq!(fallback_id_for_file(
+            Path::new("plugins/libhello.so"),
+            SingleFileKind::Native), "hello");
+        assert_eq!(fallback_id_for_file(
+            Path::new("plugins/hello.dll"),
+            SingleFileKind::Native), "hello");
+        // default_files cannot escape the plugin folder, and
+        // cannot claim server-managed names.
+        for rel in ["../evil.txt", "/abs.txt", "a/../../b",
+                    "config.toml", "velors-plugin.toml",
+                    "data/kv.json", "a\\b.txt"] {
+            assert!(safe_default_rel_path(rel).is_none(),
+                "{}", rel);
+        }
+        assert_eq!(safe_default_rel_path("data/x.txt").as_deref(),
+            Some("data/x.txt"));
+        // Descriptor with a traversing default file is refused.
+        let evil = dir.join("plugins").join("evil.py");
+        std::fs::write(&evil,
+            "# velors-plugin: {\"id\":\"evil\",\
+             \"default_files\":{\"../evil.txt\":\"x\"}}\n")
+            .unwrap();
+        assert!(parse_single_file_plugin(
+            &evil, &dir.join("plugins"), SingleFileKind::Script)
+            .is_err());
+        // base64 default file content.
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(),
+            b"hello".to_vec());
+        assert!(decode_base64("!!!").is_none());
+        assert!(decode_base64("aGVsbG8").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_host_calls_refuse_symlink_escape() {
+        let dir = temp_dir("files-link");
+        write_single_python(&dir, "1.0.0",
+            "greeting = \"salam\"\n", "salam");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins[0].state, PluginState::Enabled);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret")
+            .unwrap();
+        let data = dir.join("plugins").join("hello").join("data");
+        std::os::unix::fs::symlink(&outside, data.join("link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"), data.join("link.txt"))
+            .unwrap();
+        for (call_name, args) in [
+            ("files.read", json!({"path": "link/secret.txt"})),
+            ("files.read", json!({"path": "link.txt"})),
+            ("files.write", json!({"path": "link/evil.txt",
+                                   "content": "x"})),
+            ("files.list", json!({"path": "link"})),
+            ("files.delete", json!({"path": "link.txt"})),
+        ] {
+            assert!(mgr.handle_host_call("hello", call_name, &args)
+                .is_err(), "{} {:?}", call_name, args);
+        }
+        assert!(!outside.join("evil.txt").exists());
+        // Normal data file still works.
+        mgr.handle_host_call("hello", "files.write",
+            &json!({"path": "ok.txt", "content": "fine"}))
+            .unwrap();
+        assert_eq!(mgr.handle_host_call(
+            "hello", "files.read",
+            &json!({"path": "ok.txt"})).unwrap()["content"],
+            "fine");
+        mgr.disable("hello").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn single_file_wasm_descriptor_and_data_folder() {
+        // Minimal module with a velors.plugin custom section:
+        // descriptor is read without executing anything, and
+        // load creates plugins/<id>/ like every other form.
+        // (This module exports no memory/alloc, so the wasm
+        // runtime refuses it at load — honestly, with the data
+        // folder already materialised.)
+        let dir = temp_dir("single-wasm");
+        let descriptor = json!({
+            "id": "webplug", "name": "Web Plug",
+            "version": "1.2.0", "api": "0.1",
+            "capabilities": ["config", "kv"],
+            "default_config": "greeting = \"wasm\"\n",
+            "default_files": {"data/motd.txt": "from wasm\n"},
+        }).to_string();
+        let mut module: Vec<u8> = b"\0asm\x01\0\0\0".to_vec();
+        let name = b"velors.plugin";
+        let mut section: Vec<u8> = vec![name.len() as u8];
+        section.extend_from_slice(name);
+        section.extend_from_slice(descriptor.as_bytes());
+        module.push(0); // custom section
+        // LEB128 section size (descriptor < 16 KiB here).
+        let mut size = section.len();
+        loop {
+            let mut byte = (size & 0x7f) as u8;
+            size >>= 7;
+            if size > 0 {
+                byte |= 0x80;
+            }
+            module.push(byte);
+            if size == 0 {
+                break;
+            }
+        }
+        module.extend_from_slice(&section);
+        let file = dir.join("plugins").join("webplug.wasm");
+        std::fs::write(&file, &module).unwrap();
+        let found = parse_single_file_plugin(
+            &file, &dir.join("plugins"), SingleFileKind::Wasm)
+            .unwrap();
+        assert_eq!(found.manifest.id, "webplug");
+        assert_eq!(found.manifest.version, "1.2.0");
+        assert_eq!(found.manifest.runtime_kind, "wasm");
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert_eq!(mgr.plugins.len(), 1);
+        assert!(mgr.plugins[0].source_file.is_some());
+        let data_folder = dir.join("plugins").join("webplug");
+        assert!(std::fs::read_to_string(
+            data_folder.join("config.toml")).unwrap()
+            .contains("greeting = \"wasm\""));
+        assert_eq!(std::fs::read_to_string(
+            data_folder.join("data").join("motd.txt")).unwrap(),
+            "from wasm\n");
+        let info = mgr.plugins_command(&["info", "webplug"]);
+        assert!(info.contains("webplug.wasm"), "{}", info);
+        assert!(info.contains("data folder:"), "{}", info);
+        // Not a module at all: refused, not defaulted.
+        std::fs::write(dir.join("plugins").join("fake.wasm"),
+            b"not wasm").unwrap();
+        assert!(parse_single_file_plugin(
+            &dir.join("plugins").join("fake.wasm"),
+            &dir.join("plugins"), SingleFileKind::Wasm).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
