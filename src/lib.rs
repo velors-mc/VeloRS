@@ -257,6 +257,7 @@ pub mod multiprotocol;
 pub mod packets;
 pub mod perf;
 pub mod player;
+pub mod plugin_wasm;
 pub mod plugins;
 pub mod raknet;
 pub mod redstone;

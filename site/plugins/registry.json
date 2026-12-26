@@ -5,22 +5,23 @@
    "category": "UI",
    "cover_url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/cover.svg",
    "description": "Live scoreboard sidebar with tags for online players, TPS, weather and more.",
-   "download_url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/",
+   "download": {
+    "files": [
+     {
+      "label": "PHP",
+      "name": "scorehud.php",
+      "platform": "any",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/plugins/scorehud/dist/scorehud.php"
+     }
+    ],
+    "kind": "single-file"
+   },
+   "download_url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/#download",
    "icon_url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/icon.svg",
    "language": "PHP",
    "license": "See repository",
    "name": "ScoreHud",
-   "package": {
-    "base": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/plugins/scorehud/",
-    "files": [
-     "velors-plugin.toml",
-     "main.php",
-     "Velors.php",
-     "config.default.toml",
-     "README.md"
-    ],
-    "folder": "scorehud"
-   },
    "readme_url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/plugins/scorehud/README.md",
    "repository": "https://github.com/velors-mc/VeloRS/tree/main/plugins/scorehud",
    "screenshots": [
@@ -34,7 +35,7 @@
     "hud",
     "placeholders"
    ],
-   "updated": "2026-12-25",
+   "updated": "2026-12-26",
    "version": "1.0.0"
   },
   {
@@ -42,24 +43,23 @@
    "category": "Example",
    "cover_url": "https://velors-mc.github.io/VeloRS/plugins/showcase/cover.svg",
    "description": "Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.",
-   "download_url": "https://velors-mc.github.io/VeloRS/plugins/showcase/",
+   "download": {
+    "files": [
+     {
+      "label": "Python",
+      "name": "showcase.py",
+      "platform": "any",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/dist/showcase.py"
+     }
+    ],
+    "kind": "single-file"
+   },
+   "download_url": "https://velors-mc.github.io/VeloRS/plugins/showcase/#download",
    "icon_url": "https://velors-mc.github.io/VeloRS/plugins/showcase/icon.svg",
    "language": "Python",
    "license": "LGPL-3.0-or-later",
    "name": "Showcase",
-   "package": {
-    "base": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/",
-    "files": [
-     "velors-plugin.toml",
-     "main.py",
-     "velors.py",
-     "README.md",
-     "ui-pack/manifest.json",
-     "ui-pack/ui/_ui_defs.json",
-     "ui-pack/ui/hud_screen.json"
-    ],
-    "folder": "showcase-python"
-   },
    "readme_url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/README.md",
    "repository": "https://github.com/velors-mc/VeloRS/tree/main/examples/plugins/showcase-python",
    "screenshots": [
@@ -74,29 +74,48 @@
     "custom-ui",
     "mob-ai"
    ],
-   "updated": "2026-12-25",
+   "updated": "2026-12-26",
    "version": "1.0.0"
   },
   {
    "author": "velors",
    "category": "Admin",
    "cover_url": "https://velors-mc.github.io/VeloRS/plugins/multiworld/cover.svg",
-   "description": "Create, load, clone and teleport between extra worlds on one velors server — /mw commands and a form UI, native Rust.",
-   "download_url": "https://velors-mc.github.io/VeloRS/plugins/multiworld/",
+   "description": "Create, load, clone, import and teleport between extra worlds on one velors server — /mw commands and a form UI. One file: multiworld.wasm (any OS), .so or .dll.",
+   "download": {
+    "files": [
+     {
+      "encoding": "base64",
+      "label": "Wasm",
+      "name": "multiworld.wasm",
+      "platform": "wasm",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/multiworld-rust/dist/multiworld.wasm.b64"
+     },
+     {
+      "encoding": "base64",
+      "label": "Linux",
+      "name": "multiworld.so",
+      "platform": "linux",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/multiworld-rust/dist/multiworld.so.b64"
+     },
+     {
+      "encoding": "base64",
+      "label": "Windows",
+      "name": "multiworld.dll",
+      "platform": "windows",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/multiworld-rust/dist/multiworld.dll.b64"
+     }
+    ],
+    "kind": "single-file"
+   },
+   "download_url": "https://velors-mc.github.io/VeloRS/plugins/multiworld/#download",
    "icon_url": "https://velors-mc.github.io/VeloRS/plugins/multiworld/icon.svg",
    "language": "Rust",
    "license": "LGPL-3.0-or-later",
    "name": "MultiWorld",
-   "package": {
-    "base": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/multiworld-rust/dist/",
-    "files": [
-     "velors-plugin.toml",
-     "config.default.toml",
-     "README.md",
-     "libmultiworld.so.b64"
-    ],
-    "folder": "multiworld"
-   },
    "readme_url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/multiworld-rust/README.md",
    "repository": "https://github.com/velors-mc/VeloRS/tree/main/examples/plugins/multiworld-rust",
    "screenshots": [

@@ -26,8 +26,8 @@
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="manifest" href="../../site.webmanifest">
 <link rel="preload" href="../../assets/fonts/minecraft-five-bold.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="../../assets/style.css?v=dl26-20251226">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "Showcase", "description": "Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.", "url": "https://velors-mc.github.io/VeloRS/plugins/showcase/", "image": "https://velors-mc.github.io/VeloRS/plugins/showcase/cover.svg", "applicationCategory": "GameApplication", "operatingSystem": "Android, Windows, Linux", "softwareVersion": "1.0.0", "author": {"@type": "Person", "name": "velors"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "downloadUrl": "https://github.com/velors-mc/VeloRS/tree/main/examples/plugins/showcase-python"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "velors", "item": "https://velors-mc.github.io/VeloRS/"}, {"@type": "ListItem", "position": 2, "name": "Plugin Store", "item": "https://velors-mc.github.io/VeloRS/plugins/"}, {"@type": "ListItem", "position": 3, "name": "Showcase", "item": "https://velors-mc.github.io/VeloRS/plugins/showcase/"}]}]}</script>
+<link rel="stylesheet" href="../../assets/style.css?v=sf1-20251226">
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "Showcase", "description": "Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.", "url": "https://velors-mc.github.io/VeloRS/plugins/showcase/", "image": "https://velors-mc.github.io/VeloRS/plugins/showcase/cover.svg", "applicationCategory": "GameApplication", "operatingSystem": "Android, Windows, Linux", "softwareVersion": "1.0.0", "author": {"@type": "Person", "name": "velors"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "downloadUrl": "https://velors-mc.github.io/VeloRS/plugins/showcase/#download"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "velors", "item": "https://velors-mc.github.io/VeloRS/"}, {"@type": "ListItem", "position": 2, "name": "Plugin Store", "item": "https://velors-mc.github.io/VeloRS/plugins/"}, {"@type": "ListItem", "position": 3, "name": "Showcase", "item": "https://velors-mc.github.io/VeloRS/plugins/showcase/"}]}]}</script>
 </head>
 <body>
 <!-- Pixelarticons by Gerrit Halfmann, MIT License. See assets/ICONS-LICENSE.txt -->
@@ -45,16 +45,25 @@
 <p class="lead">Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.</p>
 <div class="tags"><span class="tag">Example</span><span class="tag purple">Python</span><span class="tag">v1.0.0</span><span class="tag">Official</span><span class="tag">forms</span><span class="tag">bossbar</span><span class="tag">scoreboard</span><span class="tag">custom-ui</span><span class="tag">mob-ai</span></div>
 <div class="btns" style="justify-content:flex-start">
-<button type="button" id="download" class="btn primary" data-plugin-download="{&quot;name&quot;: &quot;Showcase&quot;, &quot;version&quot;: &quot;1.0.0&quot;, &quot;folder&quot;: &quot;showcase-python&quot;, &quot;base&quot;: &quot;https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/&quot;, &quot;files&quot;: [&quot;velors-plugin.toml&quot;, &quot;main.py&quot;, &quot;velors.py&quot;, &quot;README.md&quot;, &quot;ui-pack/manifest.json&quot;, &quot;ui-pack/ui/_ui_defs.json&quot;, &quot;ui-pack/ui/hud_screen.json&quot;]}"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download Showcase</button>
+<button type="button" id="download" class="btn primary" data-plugin-file="{&quot;name&quot;: &quot;showcase.py&quot;, &quot;url&quot;: &quot;https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/dist/showcase.py&quot;}"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download showcase.py</button>
 <a class="btn" href="https://github.com/velors-mc/VeloRS/tree/main/examples/plugins/showcase-python" rel="noopener"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-github"></use></svg>Source</a>
 <a class="btn" href="../../docs/"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Plugin API docs</a>
 </div>
+<p class="mut">Install: download <code>showcase.py</code>, drop that one file into your server's <code>plugins/</code> folder and restart velors. The plugin creates its own <code>plugins/showcase/</code> config/data folder on first load — nothing to unpack, nothing else to copy. Folder plugins keep working the same way.</p>
 </div>
 </section>
 <div class="plugin-layout">
 <article class="readme" id="plugin-readme" data-readme-url="https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/showcase-python/README.md">
 <h2>Showcase</h2>
-<p>Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.</p>
+<p>The official velors Plugin API showcase, written in Python. One plugin demonstrates the main building blocks plugin developers use every day.</p>
+<h3>Features</h3>
+<ul><li>Scoreboard sidebar and boss bar updates</li><li>Forms and custom JSON UI</li><li>Custom mob AI registration and spawning</li><li>Commands, events, scheduler and key-value storage</li><li>Player, world and entity host API calls</li></ul>
+<h3>Install</h3>
+<p><strong>One line:</strong> download <code>showcase.py</code>, drop it into <code>plugins/</code>, restart — done. The manifest and Python SDK are embedded in that one file; on first load the server creates <code>plugins/showcase/</code> (<code>config.toml</code> + <code>data/</code>, including <code>data/ui-pack/</code> for <code>/showcase ui</code>) automatically. No zip, no sidecar files. (The folder form — copy <code>examples/plugins/showcase-python/</code> into <code>plugins/</code> — still works.) Requires Python 3 on the host.</p>
+<h3>Commands</h3>
+<div class="tblwrap"><table><tr><th>Command</th><th>Description</th></tr><tr><td><code>/showcase</code></td><td>Open the showcase menu</td></tr><tr><td><code>/showcase ai</code></td><td>Try the custom mob AI demo</td></tr><tr><td><code>/showcase form</code></td><td>Open the form demo</td></tr><tr><td><code>/showcase ui</code></td><td>Open the custom JSON UI demo</td></tr></table></div>
+<h3>Learn from it</h3>
+<p>Read <code>main.py</code> next to the <a href="https://velors-mc.github.io/VeloRS/docs/" rel="noopener">Plugin API documentation</a> — every feature in this plugin maps to a documented host call, event or UI helper.</p>
 </article>
 <aside class="plugin-side">
 <h2>Plugin info</h2>
@@ -64,19 +73,20 @@
 <dt>Language</dt><dd>Python</dd>
 <dt>Category</dt><dd>Example</dd>
 <dt>License</dt><dd>LGPL-3.0-or-later</dd>
-<dt>Updated</dt><dd>2026-12-25</dd>
+<dt>Updated</dt><dd>2026-12-26</dd>
 <dt>Status</dt><dd>Official</dd>
 </dl>
 <h2>Screenshots</h2>
 <div class="plugin-shots"><img src="https://velors-mc.github.io/VeloRS/plugins/showcase/cover.svg" alt="Showcase screenshot" loading="lazy"></div>
 <h2>More plugins</h2>
-<ul><li><a href="../scorehud/">ScoreHud</a> — Live scoreboard sidebar with tags for online players, TPS, weather and more.</li></ul>
+<ul><li><a href="../scorehud/">ScoreHud</a> — Live scoreboard sidebar with tags for online players, TPS, weather and more.</li><li><a href="../multiworld/">MultiWorld</a> — Create, load, clone, import and teleport between extra worlds on one velors server — /mw commands and a form UI. One file: multiworld.wasm (any OS), .so or .dll.</li></ul>
 <p class="mut small">Description loads live from the plugin owner's README; the text above is also indexed for search.</p>
 </aside>
 </div>
 </div></main>
 <footer class="site"><div class="wrap"><div class="cols"><div><p>velors is an independent, unofficial project and is not affiliated with, endorsed by, or sponsored by Mojang or Microsoft. Minecraft is a trademark of Mojang AB / Microsoft.</p>
 <p>Licensed under LGPL-3.0-or-later · <a href="https://github.com/velors-mc/VeloRS">Source on GitHub</a></p></div><nav aria-label="Footer"><a href="../../"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-home"></use></svg>Home</a><a href="../../docs/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Docs</a><a href="../../plugins/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-package"></use></svg>Plugin Store</a><a href="../../download/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download</a><a href="../../install/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-terminal"></use></svg>Install</a><a href="../../benchmark/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-chart-bar-big"></use></svg>Benchmark</a><a href="../../fa/" hreflang="fa"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-languages"></use></svg>فارسی</a></nav></div></div><p class="icon-credit">Pixel icons: <a href="https://icons.d2studio.dev" rel="noopener">icons-d2</a> · Pixelarticons by Gerrit Halfmann (<a href="../../assets/ICONS-LICENSE.txt">MIT</a>)</p></footer>
-<script src="../../assets/header.js?v=dl26-20251226" defer></script>
-<script src="../../assets/plugin-page.js?v=dl26-20251226" defer></script><script src="../../assets/plugin-download.js?v=dl26-20251226" defer></script></body>
+<script src="../../assets/header.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-page.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-download.js?v=sf1-20251226" defer></script></body>
 </html>

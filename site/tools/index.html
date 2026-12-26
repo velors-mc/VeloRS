@@ -40,10 +40,25 @@
 <main class="page"><div class="wrap">
 <section class="store-hero"><h1>velors Tools</h1>
 <p class="lead">Build a plugin in your browser: generate a ready project, get the exact compile commands for <strong>Rust, Python, Go or PHP</strong>, validate your manifest, and crop a square store cover.</p>
-<div class="btns" style="justify-content:flex-start"><a class="btn store" href="#scaffold">Plugin scaffold &amp; compile</a><a class="btn" href="#validate">Manifest validator</a><a class="btn" href="#cover">Square cover cropper</a><a class="btn" href="#form">Form builder</a></div></section>
+<div class="btns" style="justify-content:flex-start"><a class="btn store" href="#single-file">Make a single-file plugin</a><a class="btn" href="#scaffold">Plugin scaffold &amp; compile</a><a class="btn" href="#validate">Manifest validator</a><a class="btn" href="#cover">Square cover cropper</a><a class="btn" href="#form">Form builder</a></div></section>
 
-<h2 id="scaffold">1 · Plugin scaffold &amp; compile</h2>
-<p>Fill this in and download a ready-to-run plugin folder. Python and PHP plugins run as-is — no compile step. Go and Rust compile to a native library/binary with the commands shown.</p>
+<h2 id="single-file">1 · Make a single-file plugin</h2>
+<p>One file is the whole plugin: build it here, drop it into <code>plugins/</code>, restart velors. Its <code>plugins/&lt;id&gt;/</code> config/data folder is created automatically on first load. Folder plugins keep working too — copy the folder into <code>plugins/</code> the same way. Archives are not an install method: velors loads the plugin file itself, never a packed bundle.</p>
+<p><strong>Python / PHP:</strong> packaged into a single ready file (<code>&lt;id&gt;.py</code> / <code>&lt;id&gt;.php</code>) right here in your browser — pick a template, paste your code, or give your source file (plus the SDK and manifest if you have them) and download the one finished file.</p>
+<p><strong>Rust (native):</strong> real Rust cannot be compiled inside a browser, and this page does not pretend otherwise. Instead you get a ready project with a one-click GitHub Actions workflow: push it to a GitHub repo, run the workflow, and download the compiled single file — <code>&lt;id&gt;.so</code> for Linux, <code>&lt;id&gt;.dll</code> for Windows, or the portable <code>&lt;id&gt;.wasm</code> that runs on every OS — from the release it publishes.</p>
+<div class="submit-box"><form class="submit-form" id="single-file-form">
+<label>Plugin name<input id="sf-name" value="My Plugin" required></label>
+<label>Plugin id (lowercase, no spaces)<input id="sf-id" value="my-plugin" pattern="[a-z0-9_-]+" required></label>
+<label>Language<select id="sf-lang"><option value="python">Python — single .py file, packaged here</option><option value="php">PHP — single .php file, packaged here</option><option value="rust">Rust — native .so/.dll + portable .wasm via GitHub Actions</option><option value="wasm">Rust — wasm single file (same project + workflow)</option></select></label>
+<label>Capabilities (comma separated)<input id="sf-caps" value="chat.send, kv, filesystem.data"></label>
+<label>Your source file (optional — template is used otherwise)<input id="sf-src" type="file" accept=".py,.php,.rs"></label>
+<label>SDK file (optional — velors.py / Velors.php, inlined into the one file)<input id="sf-sdk" type="file" accept=".py,.php"></label>
+<label>velors-plugin.toml (optional — generated otherwise)<input id="sf-manifest" type="file" accept=".toml"></label>
+<label class="wide">…or paste your plugin code<textarea id="sf-code" rows="8" placeholder="Leave empty to start from the ready template for the language above."></textarea></label>
+<button class="btn store" type="submit"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Make my single-file plugin</button>
+</form><div id="sf-out" aria-live="polite"></div></div>
+<h2 id="scaffold">2 · Plugin scaffold &amp; compile</h2>
+<p>Fill this in and download a ready-to-run plugin folder (folder plugins still work; for the one-file form use section 1 above). Python and PHP plugins run as-is — no compile step. Go and Rust compile to a native library/binary with the commands shown.</p>
 <div class="submit-box"><form class="submit-form" id="scaffold-form">
 <label>Plugin name<input id="sc-name" value="My Plugin" required></label>
 <label>Plugin id (lowercase, no spaces)<input id="sc-id" value="my-plugin" pattern="[a-z0-9_-]+" required></label>
@@ -53,20 +68,20 @@
 </form>
 <div id="sc-out"></div></div>
 
-<h2 id="validate">2 · Manifest validator</h2>
+<h2 id="validate">3 · Manifest validator</h2>
 <p>Paste your <code>velors-plugin.toml</code> — checked locally in your browser, nothing is uploaded.</p>
 <div class="submit-box"><form class="submit-form" id="validate-form">
 <label>velors-plugin.toml<textarea id="va-text" rows="10" placeholder="id = &quot;my-plugin&quot;&#10;name = &quot;My Plugin&quot;&#10;version = &quot;1.0.0&quot;&#10;[runtime]&#10;entry = &quot;main.py&quot;"></textarea></label>
 <button class="btn store" type="submit">Validate manifest</button>
 </form><div id="va-out"></div></div>
 
-<h2 id="cover">3 · Square 1:1 cover cropper</h2>
+<h2 id="cover">4 · Square 1:1 cover cropper</h2>
 <p>Plugin Store images are always shown square. Upload any image — it is center-cropped to <strong>1024×1024</strong> here, ready to submit.</p>
 <div class="submit-box"><form class="submit-form">
 <label>Cover image<input id="cv-file" type="file" accept="image/*"></label>
 </form><div id="cv-out"></div></div>
 
-<h2 id="form">4 · Form builder</h2>
+<h2 id="form">5 · Form builder</h2>
 <p>Build a simple form and copy the SDK call for your language.</p>
 <div class="submit-box"><form class="submit-form" id="form-form">
 <label>Title<input id="fm-title" value="Shop"></label>
@@ -81,7 +96,7 @@ Close</textarea></label>
 <ul>
 <li><a href="../docs/">Plugin API documentation</a> — every host call, event and SDK.</li>
 <li><a href="../plugins/">Plugin Store</a> — submit your finished plugin with a square cover and README.</li>
-<li><a href="../install/">Install velors</a> and drop the plugin folder into <code>plugins/</code>.</li>
+<li><a href="../install/">Install velors</a> and drop the single plugin file (or folder) into <code>plugins/</code>.</li>
 </ul>
 </div>
 <script>
@@ -142,5 +157,5 @@ document.getElementById("form-form").addEventListener("submit",function(ev){
 </main>
 <footer class="site"><div class="wrap"><div class="cols"><div><p>velors is an independent, unofficial project and is not affiliated with, endorsed by, or sponsored by Mojang or Microsoft. Minecraft is a trademark of Mojang AB / Microsoft.</p>
 <p>Licensed under LGPL-3.0-or-later · <a href="https://github.com/velors-mc/VeloRS">Source on GitHub</a></p></div><nav aria-label="Footer"><a href="../"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-home"></use></svg>Home</a><a href="../docs/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Docs</a><a href="../plugins/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-package"></use></svg>Plugin Store</a><a href="../download/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download</a><a href="../install/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-terminal"></use></svg>Install</a><a href="../tools/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-tools"></use></svg>Tools</a><a href="../benchmark/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-chart-bar-big"></use></svg>Benchmark</a><a href="../fa/" hreflang="fa"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-languages"></use></svg>فارسی</a></nav></div></div><p class="icon-credit">Pixel icons: <a href="https://icons.d2studio.dev" rel="noopener">icons-d2</a> · Pixelarticons by Gerrit Halfmann (<a href="../assets/ICONS-LICENSE.txt">MIT</a>)</p></footer>
-<script src="../assets/header.js?v=tools24-20251226" defer></script></body>
+<script src="../assets/header.js?v=tools24-20251226" defer></script><script src="../assets/plugin-tools.js?v=sf1-20251226" defer></script></body>
 </html>

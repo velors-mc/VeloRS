@@ -26,8 +26,8 @@
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="manifest" href="../../site.webmanifest">
 <link rel="preload" href="../../assets/fonts/minecraft-five-bold.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="../../assets/style.css?v=dl26-20251226">
-<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "ScoreHud", "description": "Live scoreboard sidebar with tags for online players, TPS, weather and more.", "url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/", "image": "https://velors-mc.github.io/VeloRS/plugins/scorehud/cover.svg", "applicationCategory": "GameApplication", "operatingSystem": "Android, Windows, Linux", "softwareVersion": "1.0.0", "author": {"@type": "Person", "name": "RealityRoham"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "downloadUrl": "https://github.com/velors-mc/VeloRS/tree/main/plugins/scorehud"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "velors", "item": "https://velors-mc.github.io/VeloRS/"}, {"@type": "ListItem", "position": 2, "name": "Plugin Store", "item": "https://velors-mc.github.io/VeloRS/plugins/"}, {"@type": "ListItem", "position": 3, "name": "ScoreHud", "item": "https://velors-mc.github.io/VeloRS/plugins/scorehud/"}]}]}</script>
+<link rel="stylesheet" href="../../assets/style.css?v=sf1-20251226">
+<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "SoftwareApplication", "name": "ScoreHud", "description": "Live scoreboard sidebar with tags for online players, TPS, weather and more.", "url": "https://velors-mc.github.io/VeloRS/plugins/scorehud/", "image": "https://velors-mc.github.io/VeloRS/plugins/scorehud/cover.svg", "applicationCategory": "GameApplication", "operatingSystem": "Android, Windows, Linux", "softwareVersion": "1.0.0", "author": {"@type": "Person", "name": "RealityRoham"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "downloadUrl": "https://velors-mc.github.io/VeloRS/plugins/scorehud/#download"}, {"@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "velors", "item": "https://velors-mc.github.io/VeloRS/"}, {"@type": "ListItem", "position": 2, "name": "Plugin Store", "item": "https://velors-mc.github.io/VeloRS/plugins/"}, {"@type": "ListItem", "position": 3, "name": "ScoreHud", "item": "https://velors-mc.github.io/VeloRS/plugins/scorehud/"}]}]}</script>
 </head>
 <body>
 <!-- Pixelarticons by Gerrit Halfmann, MIT License. See assets/ICONS-LICENSE.txt -->
@@ -45,10 +45,11 @@
 <p class="lead">Live scoreboard sidebar with tags for online players, TPS, weather and more.</p>
 <div class="tags"><span class="tag">UI</span><span class="tag purple">PHP</span><span class="tag">v1.0.0</span><span class="tag">Reviewed</span><span class="tag">scoreboard</span><span class="tag">sidebar</span><span class="tag">hud</span><span class="tag">placeholders</span></div>
 <div class="btns" style="justify-content:flex-start">
-<button type="button" id="download" class="btn primary" data-plugin-download="{&quot;name&quot;: &quot;ScoreHud&quot;, &quot;version&quot;: &quot;1.0.0&quot;, &quot;folder&quot;: &quot;scorehud&quot;, &quot;base&quot;: &quot;https://raw.githubusercontent.com/velors-mc/VeloRS/main/plugins/scorehud/&quot;, &quot;files&quot;: [&quot;velors-plugin.toml&quot;, &quot;main.php&quot;, &quot;Velors.php&quot;, &quot;config.default.toml&quot;, &quot;README.md&quot;]}"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download ScoreHud</button>
+<button type="button" id="download" class="btn primary" data-plugin-file="{&quot;name&quot;: &quot;scorehud.php&quot;, &quot;url&quot;: &quot;https://raw.githubusercontent.com/velors-mc/VeloRS/main/plugins/scorehud/dist/scorehud.php&quot;}"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download scorehud.php</button>
 <a class="btn" href="https://github.com/velors-mc/VeloRS/tree/main/plugins/scorehud" rel="noopener"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-github"></use></svg>Source</a>
 <a class="btn" href="../../docs/"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Plugin API docs</a>
 </div>
+<p class="mut">Install: download <code>scorehud.php</code>, drop that one file into your server's <code>plugins/</code> folder and restart velors. The plugin creates its own <code>plugins/scorehud/</code> config/data folder on first load — nothing to unpack, nothing else to copy. Folder plugins keep working the same way.</p>
 </div>
 </section>
 <div class="plugin-layout">
@@ -59,7 +60,7 @@
 <h3>Features</h3>
 <ul><li>Live sidebar scoreboard rendered through the <code>scoreboard.*</code> host API</li><li>12 placeholder tags resolved every refresh: <code>{online}</code> <code>{max}</code> <code>{motd}</code> <code>{version}</code> <code>{tps}</code> <code>{mspt}</code> <code>{tick}</code> <code>{time}</code> <code>{date}</code> <code>{datetime}</code> <code>{world_time}</code> <code>{weather}</code></li><li>Configurable title and lines in <code>config.toml</code> (created from <code>config.default.toml</code> on first load), <code>\n</code>-separated lines, empty line = spacer</li><li>Ampersand color codes (<code>&amp;a</code>, <code>&amp;l</code>, <code>&amp;r</code>, ...) translated to Bedrock section codes</li><li>Efficient diff rendering: only changed lines are re-queued each update</li><li><code>/scorehud [toggle|reload|status]</code> command, works from console and in-game</li><li>Toggle state persisted via KV storage; sidebar re-sent 20 ticks after a player joins</li><li>Tag values that the server has not fed yet render as <code>?</code> instead of invented data</li></ul>
 <h3>Install</h3>
-<p>Copy the <code>plugins/scorehud/</code> folder into your VeloRS <code>plugins/</code> directory and start the server. Requires PHP 8.0+ on the host (VeloRS runs PHP plugins as subprocesses).</p>
+<p><strong>One line:</strong> download <code>scorehud.php</code>, drop it into <code>plugins/</code>, restart — done. The manifest, default config and PHP SDK are embedded in that one file; on first load the server creates <code>plugins/scorehud/</code> (<code>config.toml</code> + <code>data/</code>) automatically. No zip, no sidecar files. (The folder form — copy <code>plugins/scorehud/</code> into <code>plugins/</code> — still works.) Requires PHP 8.0+ on the host.</p>
 <h3>Configuration</h3>
 <p><code>config.toml</code>:</p>
 <pre><code>title = &quot;&amp;l&amp;bVeloRS &amp;fScoreHud&quot;
@@ -88,19 +89,20 @@ lines = &quot;&quot;&quot;&amp;7Online: &amp;a{online}&amp;7/&amp;f{max}
 <dt>Language</dt><dd>PHP</dd>
 <dt>Category</dt><dd>UI</dd>
 <dt>License</dt><dd>See repository</dd>
-<dt>Updated</dt><dd>2026-12-25</dd>
+<dt>Updated</dt><dd>2026-12-26</dd>
 <dt>Status</dt><dd>Reviewed</dd>
 </dl>
 <h2>Screenshots</h2>
 <div class="plugin-shots"><img src="https://velors-mc.github.io/VeloRS/plugins/scorehud/cover.svg" alt="ScoreHud screenshot" loading="lazy"></div>
 <h2>More plugins</h2>
-<ul><li><a href="../showcase/">Showcase</a> — Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.</li></ul>
+<ul><li><a href="../showcase/">Showcase</a> — Official example: scoreboard, boss bar, forms, custom JSON UI and custom mob AI in one plugin.</li><li><a href="../multiworld/">MultiWorld</a> — Create, load, clone, import and teleport between extra worlds on one velors server — /mw commands and a form UI. One file: multiworld.wasm (any OS), .so or .dll.</li></ul>
 <p class="mut small">Description loads live from the plugin owner's README; the text above is also indexed for search.</p>
 </aside>
 </div>
 </div></main>
 <footer class="site"><div class="wrap"><div class="cols"><div><p>velors is an independent, unofficial project and is not affiliated with, endorsed by, or sponsored by Mojang or Microsoft. Minecraft is a trademark of Mojang AB / Microsoft.</p>
 <p>Licensed under LGPL-3.0-or-later · <a href="https://github.com/velors-mc/VeloRS">Source on GitHub</a></p></div><nav aria-label="Footer"><a href="../../"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-home"></use></svg>Home</a><a href="../../docs/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Docs</a><a href="../../plugins/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-package"></use></svg>Plugin Store</a><a href="../../download/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download</a><a href="../../install/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-terminal"></use></svg>Install</a><a href="../../benchmark/"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-chart-bar-big"></use></svg>Benchmark</a><a href="../../fa/" hreflang="fa"><svg class="ic ic-nav" aria-hidden="true" focusable="false"><use href="#px-languages"></use></svg>فارسی</a></nav></div></div><p class="icon-credit">Pixel icons: <a href="https://icons.d2studio.dev" rel="noopener">icons-d2</a> · Pixelarticons by Gerrit Halfmann (<a href="../../assets/ICONS-LICENSE.txt">MIT</a>)</p></footer>
-<script src="../../assets/header.js?v=dl26-20251226" defer></script>
-<script src="../../assets/plugin-page.js?v=dl26-20251226" defer></script><script src="../../assets/plugin-download.js?v=dl26-20251226" defer></script></body>
+<script src="../../assets/header.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-page.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-download.js?v=sf1-20251226" defer></script></body>
 </html>

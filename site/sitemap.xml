@@ -72,19 +72,6 @@
   <changefreq>weekly</changefreq>
   <priority>0.95</priority>
  </url>
-
- <url>
-  <loc>https://velors-mc.github.io/VeloRS/plugins/scorehud/</loc>
-  <lastmod>2026-12-25</lastmod>
-  <changefreq>weekly</changefreq>
-  <priority>0.85</priority>
- </url>
- <url>
-  <loc>https://velors-mc.github.io/VeloRS/plugins/showcase/</loc>
-  <lastmod>2026-12-25</lastmod>
-  <changefreq>weekly</changefreq>
-  <priority>0.85</priority>
- </url>
   <url>
     <loc>https://velors-mc.github.io/VeloRS/tools/</loc>
     <lastmod>2026-12-26</lastmod>
@@ -92,6 +79,18 @@
     <priority>0.9</priority>
   </url>
 
+ <url>
+  <loc>https://velors-mc.github.io/VeloRS/plugins/scorehud/</loc>
+  <lastmod>2026-12-26</lastmod>
+  <changefreq>weekly</changefreq>
+  <priority>0.85</priority>
+ </url>
+ <url>
+  <loc>https://velors-mc.github.io/VeloRS/plugins/showcase/</loc>
+  <lastmod>2026-12-26</lastmod>
+  <changefreq>weekly</changefreq>
+  <priority>0.85</priority>
+ </url>
  <url>
   <loc>https://velors-mc.github.io/VeloRS/plugins/multiworld/</loc>
   <lastmod>2026-12-26</lastmod>
