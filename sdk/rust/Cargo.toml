@@ -2,7 +2,7 @@
 name = "velors-plugin-sdk"
 version = "0.5.1"
 edition = "2021"
-description = "velors plugin SDK for Rust (native cdylib, C ABI v1)"
+description = "velors plugin SDK for Rust (native cdylib C ABI v1 + WASM single-file, same source)"
 license = "MIT"
 
 [dependencies]
@@ -12,3 +12,4 @@ serde_json = "1"
 # does); keep unwind so catch_unwind works in the cdylib.
 [profile.release]
 panic = "unwind"
+

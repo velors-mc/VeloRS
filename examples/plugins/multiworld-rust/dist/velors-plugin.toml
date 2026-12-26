@@ -5,9 +5,19 @@ api = "0.1"
 authors = ["EXBY"]
 description = "Official multi-world plugin: create/load/unload/clone/delete worlds, teleport + form UI, per-world-group inventories, walk-in portals"
 
+# Single-file install: this manifest and the default config are
+# embedded in the binary (descriptor, see src/lib.rs). The user
+# drops ONE file into plugins/ — multiworld.wasm (any
+# platform), multiworld.so on Linux, multiworld.dll on
+# Windows — and restarts. On first load the
+# plugin folder plugins/multiworld/ is created with config.toml
+# (from the embedded default) and data/ (portals, inventories).
 [runtime]
 kind = "native"
-entry = "libmultiworld.so"
+entry = "multiworld.so"
+entry_windows = "multiworld.dll"
+entry_wasm = "multiworld.wasm"
+single_file = true
 
 [[commands]]
 name = "mw"
@@ -82,16 +92,16 @@ default = "op"
 description = "/mw portal create|list|remove"
 default = "op"
 
+[permissions."multiworld.reload"]
+description = "/mw reload (re-read config.toml)"
+default = "op"
+
 [permissions."multiworld.import"]
 description = "/mw import (Bedrock .mcworld/.zip/folder from imports/ or worlds/)"
 default = "op"
 
 [permissions."multiworld.import_main"]
 description = "/mw import-main (replace main world; confirm + backup + restart)"
-default = "op"
-
-[permissions."multiworld.reload"]
-description = "/mw reload (re-read config.toml)"
 default = "op"
 
 [permissions."multiworld.admin"]
@@ -103,8 +113,8 @@ children = [
   "multiworld.who", "multiworld.create", "multiworld.load",
   "multiworld.unload", "multiworld.delete", "multiworld.clone",
   "multiworld.set", "multiworld.setspawn", "multiworld.portal",
-  "multiworld.import", "multiworld.import_main",
-  "multiworld.reload",
+  "multiworld.reload", "multiworld.import",
+  "multiworld.import_main",
 ]
 
 [capabilities]
@@ -117,3 +127,6 @@ ui_forms = true
 kv = true
 config = true
 services = true
+# Own folder plugins/multiworld/ (config.toml + data/):
+# data_dir host call + files under data/ only.
+"filesystem.data" = true

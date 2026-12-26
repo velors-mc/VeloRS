@@ -20,6 +20,12 @@
 //
 // Build a binary and point velors-plugin.toml runtime.entry at it
 // (or entry = "main.go" to run via `go run` on desktop).
+//
+// Single-file form (the store form): call SetDescriptor with the
+// manifest JSON (id/name/version/api/capabilities/commands plus
+// default_config/default_files) and drop the one compiled binary
+// into plugins/ — no folder, no velors-plugin.toml. The server
+// creates plugins/<id>/ with config.toml + data/ on first load.
 // Full API: docs/PLUGINS.md.
 package velors
 
@@ -76,7 +82,19 @@ var (
 	Info map[string]any
 	// Config is the plugin config.toml as a map (refreshed by GetConfig).
 	Config map[string]any
+	// descriptor holds the embedded single-file manifest string;
+	// referenced by Run so the literal stays in the binary.
+	descriptor string
 )
+
+// SetDescriptor embeds the plugin manifest in the binary for the
+// single-file form: the server scans the dropped executable for
+// the "velors-plugin: {json}" marker and reads id/name/version/
+// api/capabilities/commands/default_config/default_files from
+// it. Call it before Run, with a JSON string literal.
+func SetDescriptor(json string) {
+	descriptor = "velors-plugin: " + json
+}
 
 // On registers a before-event handler.
 func On(event string, fn func(*Event)) {
@@ -523,6 +541,7 @@ func readMessage() map[string]any {
 
 // Run is the plugin main loop; call it last from main().
 func Run() {
+	_ = descriptor // keep the embedded manifest in the binary
 	for {
 		var msg map[string]any
 		if len(pending) > 0 {

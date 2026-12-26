@@ -15,10 +15,6 @@
 //!   worlds.delete{name}      worlds.clone{from,to}
 //!   worlds.set{name,key,value}
 //!   worlds.teleport{player,world,x?,y?,z?}
-//!   worlds.import{name,source?}  (Bedrock .mcworld/.zip
-//!                 or folder under worlds/ or imports/)
-//!   worlds.import_main{source,confirm?}  (staged main
-//!                 replacement; backup + restart)
 //!   errors: {error:"..."}
 //!
 //! On top of that this plugin provides the /mw command tree,
@@ -26,19 +22,160 @@
 //! player.inventory + inventory.set_item/clear) and walk-in
 //! portals (via the player.move before-event).
 //!
-//! Build: cargo build --release
-//! Install: copy dist/libmultiworld.so + velors-plugin.toml +
-//! config.default.toml into plugins/multiworld/ and restart
-//! (native plugins cannot hot-reload). See README.md.
+//! Single-file install: drop ONE file into `plugins/` —
+//! `multiworld.wasm` (any platform), `multiworld.so` on
+//! Linux, `multiworld.dll` on Windows —
+//! and restart. The manifest + default config are embedded
+//! in the binary (descriptor exports below); on first load
+//! the plugin's own folder is created:
+//!
+//!   plugins/multiworld.so     (the file you installed)
+//!   plugins/multiworld/
+//!     config.toml             (from the embedded default)
+//!     data/portals.json       (portals made in game)
+//!     data/inventories/       (per-world-group inventories)
+//!     data/lastworld.json     (last world of each player)
+//!
+//! Data files go through the sandboxed `files.*` host API
+//! (the plugin's own data/ folder only). Old KV data
+//! (portals / inv:* / lastworld:*) is migrated into data/
+//! on first use and then left untouched.
+//!
+//! Build: cargo build --release (see build-dist.sh;
+//! wasm: scripts/build-wasm-plugin.sh . multiworld.wasm)
+//! Native plugins cannot hot-reload. See README.md.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+// now_ms() instead of std::time::Instant: the same source
+// builds native and WASM (guest std has no clock).
 
 use velors_plugin_sdk::serde_json::{json, Value as Json};
 use velors_plugin_sdk::*;
 
 const GENERATORS: &[&str] = &["normal", "flat", "void", "nether", "end"];
 const SET_KEYS: &[&str] = &["gamemode", "difficulty", "pvp", "autoload"];
+
+// ---------------------------------------------------------------------------
+// Embedded descriptor (single-file contract)
+//
+// The loader reads these exports from the bare .so/.dll in
+// plugins/ — no sidecar manifest/config files are installed.
+// It creates plugins/multiworld/ with config.toml from
+// `default_config_toml`; the plugin also self-bootstraps the
+// same folder on load, so either side alone is enough.
+// ---------------------------------------------------------------------------
+
+pub const PLUGIN_ID: &str = "multiworld";
+pub const PLUGIN_VERSION: &str = "1.0.0";
+pub const DESCRIPTOR_VERSION: u32 = 1;
+pub const MANIFEST_TOML: &str = include_str!("../velors-plugin.toml");
+pub const DEFAULT_CONFIG_TOML: &str =
+    include_str!("../config.default.toml");
+
+/// Descriptor as JSON: everything the loader needs to register
+/// the plugin and create its folder, without running plugin code.
+pub fn descriptor_json() -> Json {
+    json!({
+        "descriptor_version": DESCRIPTOR_VERSION,
+        "id": PLUGIN_ID,
+        "name": "MultiWorld",
+        "version": PLUGIN_VERSION,
+        "api": "0.1",
+        "kind": "native",
+        "single_file": true,
+        "entry": "multiworld.so",
+        "entry_windows": "multiworld.dll",
+        "folder": "multiworld",
+        "config_file": "config.toml",
+        "data_dir": "data",
+        "manifest_toml": MANIFEST_TOML,
+        "default_config_toml": DEFAULT_CONFIG_TOML,
+    })
+}
+
+fn static_cstr(text: String) -> *const std::ffi::c_char {
+    use std::sync::OnceLock;
+    // One leaked CString per distinct call site is fine: the
+    // descriptor is immutable for the life of the process.
+    static CACHE: OnceLock<std::sync::Mutex<
+        HashMap<String, usize>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ptr) = map.get(&text) {
+        return *ptr as *const std::ffi::c_char;
+    }
+    let ptr = std::ffi::CString::new(text.clone())
+        .map(|c| c.into_raw() as usize)
+        .unwrap_or(0);
+    map.insert(text, ptr);
+    ptr as *const std::ffi::c_char
+}
+
+/// Loader entry: JSON descriptor (see `descriptor_json`).
+/// Returned pointer is process-lifetime; do not free.
+#[no_mangle]
+pub extern "C" fn velors_plugin_descriptor()
+    -> *const std::ffi::c_char
+{
+    static_cstr(descriptor_json().to_string())
+}
+
+/// Loader entry: embedded velors-plugin.toml text.
+#[no_mangle]
+pub extern "C" fn velors_plugin_manifest_toml()
+    -> *const std::ffi::c_char
+{
+    static_cstr(MANIFEST_TOML.to_string())
+}
+
+/// Loader entry: embedded default config.toml text.
+#[no_mangle]
+pub extern "C" fn velors_plugin_default_config_toml()
+    -> *const std::ffi::c_char
+{
+    static_cstr(DEFAULT_CONFIG_TOML.to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn velors_plugin_descriptor_version() -> u32 {
+    DESCRIPTOR_VERSION
+}
+
+// ---------------------------------------------------------------------------
+// Data-folder storage (data/ via the files.* host API)
+//
+// Stable, versioned JSON formats:
+//   data/portals.json            {"version":1,"portals":[...]}
+//   data/inventories/<player>__<group>.json
+//                                {"version":1,"player":..,"group":..,
+//                                 "slots":[...],"armor":[...],
+//                                 "offhand":[...],"xp_total":..}
+//   data/lastworld.json          {"version":1,"players":{name:world}}
+// ---------------------------------------------------------------------------
+
+const DATA_VERSION: u64 = 1;
+
+fn file_component(name: &str) -> String {
+    name.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            c.to_ascii_lowercase()
+        } else {
+            '_'
+        }
+    }).collect()
+}
+
+fn read_data_json(ctx: &mut Context, rel: &str) -> Option<Json> {
+    let text = ctx.file_read(rel)?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_data_json(ctx: &mut Context, rel: &str, value: &Json) -> bool {
+    // files.write creates parent folders server-side.
+    ctx.file_write(rel, &value.to_string());
+    ctx.file_exists(rel)
+}
 
 #[derive(Default)]
 struct MultiWorld {
@@ -53,16 +190,22 @@ struct MultiWorld {
     /// worlds.info player lists are the source of truth here.
     player_world: HashMap<String, String>,
     /// lowercase player name -> last portal teleport time
-    portal_cooldown: HashMap<String, Instant>,
+    portal_cooldown: HashMap<String, i64>,
     /// lowercase sender name -> (world, when asked) for the
     /// two-step /mw delete confirmation.
-    delete_pending: HashMap<String, (String, Instant)>,
+    delete_pending: HashMap<String, (String, i64)>,
     /// lowercase sender name -> (source, when asked) for
     /// the two-step /mw import-main confirmation.
-    import_main_pending: HashMap<String, (String, Instant)>,
-    /// Merged portal list (config [[portals]] + KV portals),
+    import_main_pending: HashMap<String, (String, i64)>,
+    /// Merged portal list (config [[portals]] + data/portals.json),
     /// cached so the player.move hot path does no host calls.
     portals: Vec<Json>,
+    /// plugins/multiworld/ (parent of the data_dir host path),
+    /// resolved on bootstrap; None until then / if unavailable.
+    plugin_dir: Option<PathBuf>,
+    bootstrapped: bool,
+    /// lowercase player name -> last world (data/lastworld.json)
+    last_world: HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -163,9 +306,169 @@ fn pos_of(v: &Json) -> Option<(f64, f64, f64)> {
 
 impl MultiWorld {
     fn ensure_config(&mut self, ctx: &mut Context) {
+        if !self.bootstrapped {
+            self.bootstrap(ctx);
+        }
         if self.config.is_null() {
             self.config = ctx.config();
             self.refresh_portals(ctx);
+        }
+    }
+
+    /// First-load folder bootstrap: plugins/multiworld/ with
+    /// config.toml (embedded default, only when missing/empty —
+    /// user edits are never overwritten) and data/ +
+    /// data/inventories/. The loader normally creates this from
+    /// the descriptor; doing it here too makes the bare single
+    /// file work even before/without loader support. Data files
+    /// themselves go through the files.* API; direct fs is only
+    /// for the folder + config.toml next to data/.
+    fn bootstrap(&mut self, ctx: &mut Context) {
+        self.bootstrapped = true;
+        let data_path = ctx.host_call("data_dir", json!({}))
+            .get("path").and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(data_path) = data_path {
+            let data_dir = PathBuf::from(&data_path);
+            if let Some(plugin_dir) = data_dir.parent() {
+                self.plugin_dir = Some(plugin_dir.to_path_buf());
+                // WASM guests have no filesystem: the loader
+                // already created config.toml + data/ from the
+                // descriptor, and data files go through files.*.
+                if cfg!(not(target_arch = "wasm32")) {
+                let _ = std::fs::create_dir_all(
+                    plugin_dir.join("data").join("inventories"));
+                let config_path = plugin_dir.join("config.toml");
+                let needs_default = match std::fs::metadata(&config_path) {
+                    Ok(m) => m.len() == 0,
+                    Err(_) => true,
+                };
+                if needs_default {
+                    match std::fs::write(&config_path,
+                                         DEFAULT_CONFIG_TOML) {
+                        Ok(()) => ctx.info(
+                            "multiworld: created plugins/multiworld/\
+                             config.toml from embedded default"),
+                        Err(e) => ctx.log("warn", &format!(
+                            "multiworld: cannot write {}: {} \
+                             (built-in defaults still apply)",
+                            config_path.display(), e)),
+                    }
+                }
+                }
+            }
+        }
+        // lastworld: data file first, KV migration fallback.
+        if let Some(doc) = read_data_json(ctx, "lastworld.json") {
+            if let Some(players) = doc.get("players")
+                .and_then(|v| v.as_object())
+            {
+                for (name, world) in players {
+                    if let Some(w) = world.as_str() {
+                        self.last_world
+                            .insert(name.to_lowercase(), w.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_last_world(&mut self, ctx: &mut Context,
+                       player: &str, world: &str) {
+        self.last_world.insert(player.to_lowercase(),
+                               world.to_string());
+        let players: serde_json::Map<String, Json> = self.last_world
+            .iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        write_data_json(ctx, "lastworld.json", &json!({
+            "version": DATA_VERSION, "players": players,
+        }));
+    }
+
+    fn last_world_of(&mut self, ctx: &mut Context,
+                     player: &str) -> Option<String> {
+        if let Some(w) = self.last_world.get(&player.to_lowercase()) {
+            return Some(w.clone());
+        }
+        // Migration: pre-single-file installs kept this in KV.
+        let legacy = ctx.kv_get(
+            &format!("lastworld:{}", player.to_lowercase()));
+        if let Some(w) = legacy.as_str() {
+            let w = w.to_string();
+            self.save_last_world(ctx, player, &w);
+            return Some(w);
+        }
+        None
+    }
+
+    /// Portals stored in data/portals.json; migrates the old
+    /// KV "portals" list on first use.
+    fn stored_portals(&mut self, ctx: &mut Context) -> Vec<Json> {
+        if let Some(doc) = read_data_json(ctx, "portals.json") {
+            return doc.get("portals").and_then(|v| v.as_array())
+                .cloned().unwrap_or_default();
+        }
+        let legacy = ctx.kv_get("portals");
+        if let Some(list) = legacy.as_array() {
+            if !list.is_empty() {
+                let list = list.clone();
+                self.save_stored_portals(ctx, &list);
+                ctx.info(&format!(
+                    "multiworld: migrated {} portal(s) from KV \
+                     to data/portals.json", list.len()));
+                return list;
+            }
+        }
+        Vec::new()
+    }
+
+    fn save_stored_portals(&self, ctx: &mut Context,
+                           portals: &[Json]) {
+        write_data_json(ctx, "portals.json", &json!({
+            "version": DATA_VERSION, "portals": portals,
+        }));
+    }
+
+    fn inventory_rel(player: &str, group: &str) -> String {
+        format!("inventories/{}__{}.json",
+                file_component(player), file_component(group))
+    }
+
+    /// Saved inventory for a group: data file first, legacy KV
+    /// key migrated into the file on first read.
+    fn load_saved_inventory(&self, ctx: &mut Context,
+                            player: &str, group: &str) -> Json {
+        let rel = Self::inventory_rel(player, group);
+        if let Some(doc) = read_data_json(ctx, &rel) {
+            return doc;
+        }
+        let legacy = ctx.kv_get(&format!(
+            "inv:{}:{}", player.to_lowercase(), group));
+        if legacy.is_object() {
+            let mut doc = legacy.clone();
+            doc["version"] = json!(DATA_VERSION);
+            doc["player"] = json!(player.to_lowercase());
+            doc["group"] = json!(group);
+            write_data_json(ctx, &rel, &doc);
+            return doc;
+        }
+        json!(null)
+    }
+
+    fn store_saved_inventory(&self, ctx: &mut Context,
+                             player: &str, group: &str,
+                             mut saved: Json) {
+        saved["version"] = json!(DATA_VERSION);
+        saved["player"] = json!(player.to_lowercase());
+        saved["group"] = json!(group);
+        let rel = Self::inventory_rel(player, group);
+        if !write_data_json(ctx, &rel, &saved) {
+            // Data folder unavailable: keep the old KV route so
+            // items are never silently dropped.
+            ctx.log("warn", &format!(
+                "multiworld: data/ write failed for {}, \
+                 falling back to KV", rel));
+            ctx.kv_set(&format!("inv:{}:{}",
+                                player.to_lowercase(), group), saved);
         }
     }
 
@@ -217,12 +520,10 @@ impl MultiWorld {
         for p in portals.iter_mut() {
             p["source"] = json!("config");
         }
-        if let Some(kv) = ctx.kv_get("portals").as_array() {
-            for p in kv {
-                let mut p = p.clone();
-                p["source"] = json!("kv");
-                portals.push(p);
-            }
+        for p in self.stored_portals(ctx) {
+            let mut p = p.clone();
+            p["source"] = json!("data");
+            portals.push(p);
         }
         self.portals = portals;
     }
@@ -370,8 +671,7 @@ impl MultiWorld {
                 saved["food"] = f.clone();
             }
         }
-        ctx.kv_set(&format!("inv:{}:{}",
-                            player.to_lowercase(), group), saved);
+        self.store_saved_inventory(ctx, player, group, saved);
         Ok(())
     }
 
@@ -382,8 +682,7 @@ impl MultiWorld {
     /// restored — the read side does not expose it.
     fn restore_inventory(&self, ctx: &mut Context, player: &str,
                          group: &str) {
-        let saved = ctx.kv_get(&format!(
-            "inv:{}:{}", player.to_lowercase(), group));
+        let saved = self.load_saved_inventory(ctx, player, group);
         ctx.host_call("inventory.clear", json!({"player": player}));
         let set_slot = |ctx: &mut Context, slot: i64, stack: &Json| {
             if let Some(item) = stack.get("item")
@@ -505,8 +804,7 @@ impl MultiWorld {
         }
         self.player_world.insert(player.to_lowercase(),
                                  target_name.clone());
-        ctx.kv_set(&format!("lastworld:{}", player.to_lowercase()),
-                   json!(target_name));
+        self.save_last_world(ctx, player, &target_name);
         Ok(target_name)
     }
 
@@ -586,7 +884,12 @@ impl Plugin for MultiWorld {
             .params(&["args:message:optional"]),
     ];
 
+    fn on_load(&mut self, ctx: &mut Context) {
+        self.bootstrap(ctx);
+    }
+
     fn on_enable(&mut self, ctx: &mut Context) {
+        self.ensure_config(ctx);
         self.config = ctx.config();
         self.refresh_portals(ctx);
         match self.worlds(ctx) {
@@ -630,9 +933,7 @@ impl Plugin for MultiWorld {
             return;
         }
         let join_world = self.current_world(ctx, &player);
-        let last_world = ctx.kv_get(
-            &format!("lastworld:{}", player.to_lowercase()))
-            .as_str().map(str::to_string);
+        let last_world = self.last_world_of(ctx, &player);
         // The inventory the server restored belongs to the
         // group they logged out in. If they spawn into a
         // different group, park it and restore that group's.
@@ -655,8 +956,7 @@ impl Plugin for MultiWorld {
         }
         if let Some(w) = join_world {
             self.player_world.insert(player.to_lowercase(), w.clone());
-            ctx.kv_set(&format!("lastworld:{}", player.to_lowercase()),
-                       json!(w));
+            self.save_last_world(ctx, &player, &w);
         }
     }
 
@@ -761,7 +1061,16 @@ impl Plugin for MultiWorld {
                     return Ok(self.msg("error", "§c{error}", &[("error",
                         "world name must be [A-Za-z0-9_-], max 64")]));
                 }
-                let mut req = json!({"name": name});
+                let mut req = json!({
+                    "name": name,
+                    "gamemode": self.cfg_str(
+                        "default_gamemode", "survival"),
+                    "difficulty": self.cfg_str(
+                        "default_difficulty", "normal"),
+                    "pvp": self.cfg_bool("default_pvp", true),
+                    "autoload": self.cfg_bool(
+                        "default_autoload", true),
+                });
                 let mut generator = self.cfg_str(
                     "default_generator", "normal");
                 for tok in &args[1..] {
@@ -871,11 +1180,11 @@ impl Plugin for MultiWorld {
                 let pending_ok = self.delete_pending.get(&key)
                     .map(|(w, when)| {
                         w.eq_ignore_ascii_case(name)
-                            && when.elapsed() < Duration::from_secs(60)
+                            && now_ms() - when < 60_000
                     }).unwrap_or(false);
                 if !confirmed || !pending_ok {
                     self.delete_pending
-                        .insert(key, (name.to_string(), Instant::now()));
+                        .insert(key, (name.to_string(), now_ms()));
                     return Ok(self.msg("delete_confirm",
                         "§cThis permanently deletes world '{world}' \
                          ({count} player(s) inside). Run \
@@ -914,6 +1223,87 @@ impl Plugin for MultiWorld {
                     None => Ok(self.msg("cloned",
                         "World §a{world}§r cloned to §a{name}§r.",
                         &[("world", from), ("name", to)])),
+                }
+            }
+            "import" => {
+                if !self.can(ctx, sender, "multiworld.import", None) {
+                    return Ok(self.no_perm());
+                }
+                let Some(name) = args.first() else {
+                    return Ok("Usage: /mw import <name> [source] \
+                               — source is a .mcworld/.zip file \
+                               or world folder name in imports/ \
+                               or worlds/ (default: guessed from \
+                               <name>)".into());
+                };
+                if !valid_world_name(name) {
+                    return Ok(self.msg("error", "§c{error}", &[("error",
+                        "world name must be [A-Za-z0-9_-], max 64")]));
+                }
+                let mut req = json!({"name": name});
+                if let Some(source) = args.get(1) {
+                    req["source"] = json!(source);
+                }
+                let res = ctx.host_call("worlds.import", req);
+                match err_of(&res) {
+                    Some(e) => Ok(self.msg("error", "§c{error}",
+                                           &[("error", &e)])),
+                    None => Ok(self.msg("importing",
+                        "§e{error}",
+                        &[("error", &s(&res, "message"))]))
+                }
+            }
+            "import-main" | "import_main" => {
+                if !self.can(ctx, sender,
+                             "multiworld.import_main", None) {
+                    return Ok(self.no_perm());
+                }
+                let Some(source) = args.first() else {
+                    return Ok("Usage: /mw import-main <source> \
+                               (then /mw import-main <source> \
+                               confirm) — source is a \
+                               .mcworld/.zip or world folder in \
+                               imports/ or worlds/".into());
+                };
+                let confirmed = args.get(1)
+                    .map(|a| a.eq_ignore_ascii_case("confirm"))
+                    .unwrap_or(false);
+                let key = sender.name.to_lowercase();
+                let pending_ok = self.import_main_pending
+                    .get(&key)
+                    .map(|(src, when)| {
+                        src == source
+                            && now_ms() - when < 60_000
+                    }).unwrap_or(false);
+                if !confirmed || !pending_ok {
+                    // Ask the core for the warning text
+                    // (nothing is converted or touched).
+                    let res = ctx.host_call(
+                        "worlds.import_main",
+                        json!({"source": source}));
+                    if let Some(e) = err_of(&res) {
+                        return Ok(self.msg("error", "§c{error}",
+                                           &[("error", &e)]));
+                    }
+                    self.import_main_pending.insert(
+                        key, (source.to_string(),
+                              now_ms()));
+                    return Ok(self.msg("import_main_confirm",
+                        "§c{error} Run §f/mw import-main \
+                         {name} confirm§c within 60s.",
+                        &[("error", &s(&res, "warning")),
+                          ("name", source)]));
+                }
+                self.import_main_pending.remove(&key);
+                let res = ctx.host_call(
+                    "worlds.import_main",
+                    json!({"source": source, "confirm": true}));
+                match err_of(&res) {
+                    Some(e) => Ok(self.msg("error", "§c{error}",
+                                           &[("error", &e)])),
+                    None => Ok(self.msg("import_main_staged",
+                        "§e{error}",
+                        &[("error", &s(&res, "message"))])),
                 }
             }
             "tp" | "teleport" | "spawn" => {
@@ -1188,88 +1578,6 @@ impl Plugin for MultiWorld {
                     .insert(form_id, (sender.name.clone(), names));
                 Ok(String::new())
             }
-            "import" => {
-                if !self.can(ctx, sender, "multiworld.import", None) {
-                    return Ok(self.no_perm());
-                }
-                let Some(name) = args.first() else {
-                    return Ok("Usage: /mw import <name> [source] \
-                               — source is a .mcworld/.zip file \
-                               or world folder name in imports/ \
-                               or worlds/ (default: guessed from \
-                               <name>)".into());
-                };
-                if !valid_world_name(name) {
-                    return Ok(self.msg("error", "§c{error}", &[("error",
-                        "world name must be [A-Za-z0-9_-], max 64")]));
-                }
-                let mut req = json!({"name": name});
-                if let Some(source) = args.get(1) {
-                    req["source"] = json!(source);
-                }
-                let res = ctx.host_call("worlds.import", req);
-                match err_of(&res) {
-                    Some(e) => Ok(self.msg("error", "§c{error}",
-                                           &[("error", &e)])),
-                    None => Ok(self.msg("importing",
-                        "§e{error}",
-                        &[("error", &s(&res, "message"))]))
-                }
-            }
-            "import-main" | "import_main" => {
-                if !self.can(ctx, sender,
-                             "multiworld.import_main", None) {
-                    return Ok(self.no_perm());
-                }
-                let Some(source) = args.first() else {
-                    return Ok("Usage: /mw import-main <source> \
-                               (then /mw import-main <source> \
-                               confirm) — source is a \
-                               .mcworld/.zip or world folder in \
-                               imports/ or worlds/".into());
-                };
-                let confirmed = args.get(1)
-                    .map(|a| a.eq_ignore_ascii_case("confirm"))
-                    .unwrap_or(false);
-                let key = sender.name.to_lowercase();
-                let pending_ok = self.import_main_pending
-                    .get(&key)
-                    .map(|(src, when)| {
-                        src == source
-                            && when.elapsed()
-                                < Duration::from_secs(60)
-                    }).unwrap_or(false);
-                if !confirmed || !pending_ok {
-                    // Ask the core for the warning text
-                    // (nothing is converted or touched).
-                    let res = ctx.host_call(
-                        "worlds.import_main",
-                        json!({"source": source}));
-                    if let Some(e) = err_of(&res) {
-                        return Ok(self.msg("error", "§c{error}",
-                                           &[("error", &e)]));
-                    }
-                    self.import_main_pending.insert(
-                        key, (source.to_string(),
-                              Instant::now()));
-                    return Ok(self.msg("import_main_confirm",
-                        "§c{error} Run §f/mw import-main \
-                         {name} confirm§c within 60s.",
-                        &[("error", &s(&res, "warning")),
-                          ("name", source)]));
-                }
-                self.import_main_pending.remove(&key);
-                let res = ctx.host_call(
-                    "worlds.import_main",
-                    json!({"source": source, "confirm": true}));
-                match err_of(&res) {
-                    Some(e) => Ok(self.msg("error", "§c{error}",
-                                           &[("error", &e)])),
-                    None => Ok(self.msg("import_main_staged",
-                        "§e{error}",
-                        &[("error", &s(&res, "message"))])),
-                }
-            }
             "portal" => self.portal_command(ctx, sender, &args),
             "reload" => {
                 if !self.can(ctx, sender, "multiworld.reload", None) {
@@ -1384,20 +1692,22 @@ impl MultiWorld {
                     return Ok(self.msg("error", "§c{error}", &[("error",
                         &format!("portal '{}' already exists", name))]));
                 }
+                let default_radius = self.config
+                    .get("portal_default_radius")
+                    .and_then(|v| v.as_f64()).unwrap_or(1.5);
                 let radius = args.get(3)
                     .and_then(|r| r.parse::<f64>().ok())
-                    .unwrap_or(1.5).clamp(0.5, 16.0);
+                    .unwrap_or(default_radius).clamp(0.5, 16.0);
                 let world = self.current_world(ctx, &sender.name)
                     .unwrap_or_default();
                 let (x, y, z) = sender.position;
-                let mut kv: Vec<Json> = ctx.kv_get("portals")
-                    .as_array().cloned().unwrap_or_default();
-                kv.push(json!({
+                let mut stored = self.stored_portals(ctx);
+                stored.push(json!({
                     "name": name, "world": world,
                     "x": x, "y": y, "z": z, "radius": radius,
                     "target_world": target,
                 }));
-                ctx.kv_set("portals", json!(kv));
+                self.save_stored_portals(ctx, &stored);
                 self.refresh_portals(ctx);
                 Ok(self.msg("portal_created",
                     "Portal §a{name}§r created -> §a{world}§r.",
@@ -1410,12 +1720,11 @@ impl MultiWorld {
                 let Some(name) = args.get(1) else {
                     return Ok("Usage: /mw portal remove <name>".into());
                 };
-                let mut kv: Vec<Json> = ctx.kv_get("portals")
-                    .as_array().cloned().unwrap_or_default();
-                let before = kv.len();
-                kv.retain(|p| !s(p, "name")
+                let mut stored = self.stored_portals(ctx);
+                let before = stored.len();
+                stored.retain(|p| !s(p, "name")
                     .eq_ignore_ascii_case(name));
-                if kv.len() == before {
+                if stored.len() == before {
                     let in_config = self.portals.iter().any(|p| {
                         s(p, "name").eq_ignore_ascii_case(name)
                             && s(p, "source") == "config"
@@ -1428,7 +1737,7 @@ impl MultiWorld {
                             "no such portal"
                         })]));
                 }
-                ctx.kv_set("portals", json!(kv));
+                self.save_stored_portals(ctx, &stored);
                 self.refresh_portals(ctx);
                 Ok(self.msg("portal_removed",
                     "Portal §a{name}§r removed.",
@@ -1500,7 +1809,9 @@ impl MultiWorld {
     /// map current; an outside teleport can desync it until
     /// the next /mw tp).
     fn on_move(&mut self, ctx: &mut Context, e: &mut GenericEvent) {
-        if self.portals.is_empty() {
+        if self.portals.is_empty()
+            || !self.cfg_bool("portals_enabled", true)
+        {
             return;
         }
         let player = e.player().name;
@@ -1513,7 +1824,7 @@ impl MultiWorld {
         if let Some(last) = self.portal_cooldown
             .get(&player.to_lowercase())
         {
-            if last.elapsed() < Duration::from_secs_f64(cooldown.max(0.0)) {
+            if ((now_ms() - *last) as f64) < cooldown.max(0.0) * 1000.0 {
                 return;
             }
         }
@@ -1552,7 +1863,7 @@ impl MultiWorld {
         // Stamp the cooldown before teleporting so the move
         // events of the arrival cannot bounce straight back.
         self.portal_cooldown
-            .insert(player.to_lowercase(), Instant::now());
+            .insert(player.to_lowercase(), now_ms());
         let coords = match (portal.get("tx"), portal.get("ty"),
                             portal.get("tz")) {
             (Some(x), Some(y), Some(z)) => Some((
@@ -1566,10 +1877,12 @@ impl MultiWorld {
             Ok(Some(world)) => {
                 match self.teleport_player(ctx, &player, &world, coords) {
                     Ok(w) => {
-                        let text = self.msg("teleported",
-                            "Teleported to §a{world}§r.",
-                            &[("world", &w)]);
-                        ctx.send_message(&pref, &text);
+                        if self.cfg_bool("portal_message", true) {
+                            let text = self.msg("teleported",
+                                "Teleported to §a{world}§r.",
+                                &[("world", &w)]);
+                            ctx.send_message(&pref, &text);
+                        }
                     }
                     Err(err) => ctx.log("warn", &format!(
                         "multiworld: portal '{}' teleport of {} \
@@ -1583,4 +1896,481 @@ impl MultiWorld {
     }
 }
 
-export_plugin!(MultiWorld);
+// Embedded descriptor (manifest + default config, kept in
+// sync with velors-plugin.toml + config.default.toml): the
+// one compiled file in plugins/ is the whole plugin, native
+// (.so/.dll) or WASM (.wasm); the server creates
+// plugins/multiworld/ (config.toml + data/) on first load.
+export_plugin!(MultiWorld, descriptor = r##"{
+  "id": "multiworld",
+  "name": "MultiWorld",
+  "version": "1.0.0",
+  "api": "0.1",
+  "authors": [
+    "EXBY"
+  ],
+  "description": "Official multi-world plugin: create/load/unload/clone/delete worlds, teleport + form UI, per-world-group inventories, walk-in portals",
+  "capabilities": [
+    "chat.send",
+    "player.read",
+    "player.write",
+    "world.read",
+    "world.write",
+    "ui.forms",
+    "kv",
+    "config",
+    "services",
+    "filesystem.data"
+  ],
+  "commands": [
+    {
+      "name": "mw",
+      "description": "MultiWorld: manage and travel between worlds (/mw help)",
+      "usage": "/mw <help|list|create|load|unload|delete|clone|import|import-main|tp|spawn|setspawn|info|set|who|where|form|portal|reload> [args...]",
+      "aliases": [
+        "multiworld",
+        "mv"
+      ],
+      "permission": "multiworld.use",
+      "params": [
+        "args:message:optional"
+      ]
+    }
+  ],
+  "permissions": {
+    "multiworld.use": {
+      "default": "everyone"
+    },
+    "multiworld.list": {
+      "default": "op"
+    },
+    "multiworld.tp": {
+      "default": "op"
+    },
+    "multiworld.tp.others": {
+      "default": "op"
+    },
+    "multiworld.form": {
+      "default": "op"
+    },
+    "multiworld.info": {
+      "default": "op"
+    },
+    "multiworld.who": {
+      "default": "op"
+    },
+    "multiworld.create": {
+      "default": "op"
+    },
+    "multiworld.load": {
+      "default": "op"
+    },
+    "multiworld.unload": {
+      "default": "op"
+    },
+    "multiworld.delete": {
+      "default": "op"
+    },
+    "multiworld.clone": {
+      "default": "op"
+    },
+    "multiworld.set": {
+      "default": "op"
+    },
+    "multiworld.setspawn": {
+      "default": "op"
+    },
+    "multiworld.portal": {
+      "default": "op"
+    },
+    "multiworld.reload": {
+      "default": "op"
+    },
+    "multiworld.import": {
+      "default": "op"
+    },
+    "multiworld.import_main": {
+      "default": "op"
+    },
+    "multiworld.admin": {
+      "default": "op",
+      "children": [
+        "multiworld.use",
+        "multiworld.list",
+        "multiworld.tp",
+        "multiworld.tp.others",
+        "multiworld.form",
+        "multiworld.info",
+        "multiworld.who",
+        "multiworld.create",
+        "multiworld.load",
+        "multiworld.unload",
+        "multiworld.delete",
+        "multiworld.clone",
+        "multiworld.set",
+        "multiworld.setspawn",
+        "multiworld.portal",
+        "multiworld.reload",
+        "multiworld.import",
+        "multiworld.import_main"
+      ]
+    }
+  },
+  "runtime": {
+    "event_deadline_ms": 250,
+    "wasm_memory_mb": 64
+  },
+  "default_config": "# MultiWorld (official velors plugin) — config.toml\n#\n# This file is created for you on first load, inside the\n# plugin's own folder:\n#\n#   plugins/multiworld.wasm/.so/.dll <- the single file you install\n#   plugins/multiworld/          <- created automatically\n#     config.toml                <- this file (edit freely)\n#     data/\n#       portals.json             <- portals made in game\n#       inventories/             <- per-world-group inventories\n#       lastworld.json           <- last world of each player\n#\n# Edit, then run /mw reload in game/console (no restart needed\n# for config changes; installing/updating the .so/.dll itself\n# needs a restart).\n\n# ----------------------------------------------------------------\n# Player access\n# ----------------------------------------------------------------\n# Open these subcommands to regular (non-op) players.\n# Permission nodes multiworld.list / multiworld.tp /\n# multiworld.form still work when these are false.\nallow_player_list = true\nallow_player_tp = true\nallow_player_form = true\n\n# ----------------------------------------------------------------\n# Worlds\n# ----------------------------------------------------------------\n# /mw tp (and portals / form) to an unloaded world loads it first.\nauto_load_on_tp = true\n\n# Apply the destination world's gamemode to the player on\n# teleport (in case the core does not do it itself).\napply_world_gamemode = true\n\n# Defaults for /mw create when an option is not given on the\n# command line. generator: normal | flat | void | nether | end\n# gamemode: survival | creative | adventure | spectator\n# difficulty: peaceful | easy | normal | hard\ndefault_generator = \"normal\"\ndefault_gamemode = \"survival\"\ndefault_difficulty = \"normal\"\ndefault_pvp = true\ndefault_autoload = true\n\n# ----------------------------------------------------------------\n# Separate inventories per world group\n# ----------------------------------------------------------------\n# Worlds that share a group share one inventory; a world in no\n# group is its own group. Saved inventories live in\n# data/inventories/<player>__<group>.json inside this plugin's\n# folder. NOTE: item meta/NBT (durability, enchantments, custom\n# names) is not exposed by the plugin API read side, so a\n# swapped stack keeps item id + count only.\nseparate_inventories = true\n# Also swap XP total with the inventory group.\nseparate_xp = true\n# Also swap health/food with the inventory group.\nseparate_health_food = false\n\n# Inventory groups: group name = [worlds sharing one inventory].\n# Example (uncomment and rename to your worlds):\n[inventory_groups]\n# survival = [\"world\", \"world_nether\", \"world_the_end\"]\n# creative = [\"plots\", \"build\"]\n\n# ----------------------------------------------------------------\n# Walk-in portals\n# ----------------------------------------------------------------\n# Master switch for portal triggering (creation still works).\nportals_enabled = true\n# Seconds a player must wait between portal teleports\n# (stops bounce loops when two portals face each other).\nportal_cooldown_seconds = 3\n# Default radius (blocks) for /mw portal create when none given.\nportal_default_radius = 1.5\n# Send the \"teleported\" message when a portal triggers.\nportal_message = true\n\n# Portals defined here: stepping within `radius` blocks of\n# (x,y,z) in `world` teleports the player to `target_world`'s\n# spawn (or to tx/ty/tz when given). Portals can also be created\n# in game with /mw portal create — those are stored in\n# data/portals.json, not here.\n# [[portals]]\n# name = \"to-plots\"\n# world = \"world\"\n# x = 0.5\n# y = 64.0\n# z = 0.5\n# radius = 1.5\n# target_world = \"plots\"\n# tx = 0.5\n# ty = 65.0\n# tz = 0.5\n\n# ----------------------------------------------------------------\n# Messages\n# ----------------------------------------------------------------\n# Placeholders: {world} {player} {name} {error} {count} {group}.\n# Bedrock section-sign colour codes work.\n[messages]\nprefix = \"§6[MultiWorld]§r \"\nno_permission = \"§cYou do not have permission for that.\"\nconsole_only_player = \"§cConsole must name a player: /mw tp <world> <player>\"\nworld_not_found = \"§cWorld '{world}' does not exist. /mw list shows all worlds.\"\nteleported = \"Teleported to §a{world}§r.\"\nteleported_other = \"Teleported §a{player}§r to §a{world}§r.\"\ncreated = \"World §a{world}§r created.\"\nloaded = \"World §a{world}§r loaded.\"\nunloaded = \"World §a{world}§r unloaded.\"\ndeleted = \"World §a{world}§r deleted.\"\ncloned = \"World §a{world}§r cloned to §a{name}§r.\"\nimported = \"World §a{world}§r imported from {name} ({count} chunks). /mw tp {world} to visit it.\"\nimport_main_confirm = \"§c{error} Run §f/mw import-main {name} confirm§c within 60s.\"\nimport_main_staged = \"§e{error}\"\nimporting = \"§e{error}\"\ndelete_confirm = \"§cThis permanently deletes world '{world}' ({count} player(s) inside). Run §f/mw delete {world} confirm§c within 60s to confirm.\"\nspawn_set = \"Spawn of §a{world}§r set to your position.\"\nset_done = \"§a{world}§r: {name} = {count}.\"\nreloaded = \"MultiWorld config reloaded.\"\nportal_created = \"Portal §a{name}§r created -> §a{world}§r.\"\nportal_removed = \"Portal §a{name}§r removed.\"\nform_title = \"Travel to a world\"\nform_content = \"You are in §a{world}§r. Pick a destination:\"\nerror = \"§c{error}\"\n"
+}"##);
+
+// ---------------------------------------------------------------------------
+// Tests: descriptor contract + fake-host smoke test
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use std::sync::Mutex;
+
+    #[test]
+    fn descriptor_embeds_manifest_and_config() {
+        let d = descriptor_json();
+        assert_eq!(d["id"], "multiworld");
+        assert_eq!(d["single_file"], true);
+        assert_eq!(d["entry"], "multiworld.so");
+        assert_eq!(d["entry_windows"], "multiworld.dll");
+        assert_eq!(d["folder"], "multiworld");
+        let manifest = d["manifest_toml"].as_str().unwrap();
+        assert!(manifest.contains("id = \"multiworld\""));
+        assert!(manifest.contains("entry = \"multiworld.so\""));
+        assert!(manifest.contains("multiworld.admin"));
+        assert!(manifest.contains("\"filesystem.data\" = true"));
+        let config = d["default_config_toml"].as_str().unwrap();
+        for key in [
+            "allow_player_tp", "auto_load_on_tp",
+            "default_generator", "default_gamemode",
+            "separate_inventories", "separate_xp",
+            "portals_enabled", "portal_cooldown_seconds",
+            "[inventory_groups]", "[messages]",
+            "plugins/multiworld/",
+        ] {
+            assert!(config.contains(key), "config missing {key}");
+        }
+        // C exports agree with the Rust constants.
+        unsafe {
+            let text = CStr::from_ptr(velors_plugin_descriptor())
+                .to_str().unwrap().to_string();
+            let parsed: Json = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["id"], "multiworld");
+            assert_eq!(
+                CStr::from_ptr(velors_plugin_manifest_toml())
+                    .to_str().unwrap(),
+                MANIFEST_TOML);
+            assert_eq!(
+                CStr::from_ptr(
+                    velors_plugin_default_config_toml())
+                    .to_str().unwrap(),
+                DEFAULT_CONFIG_TOML);
+        }
+        assert_eq!(velors_plugin_descriptor_version(), 1);
+    }
+
+    #[test]
+    fn file_component_sanitizes() {
+        assert_eq!(file_component("Steve"), "steve");
+        assert_eq!(file_component("../etc"), "___etc");
+        assert_eq!(
+            MultiWorld::inventory_rel("Steve", "Plots"),
+            "inventories/steve__plots.json");
+    }
+
+    // -- fake host --------------------------------------------------
+    struct FakeState {
+        data_dir: PathBuf,
+        kv: HashMap<String, Json>,
+        worlds: Vec<Json>,
+        calls: Vec<String>,
+    }
+    static FAKE: Mutex<Option<FakeState>> = Mutex::new(None);
+
+    fn fake_world(name: &str, main: bool, gamemode: &str) -> Json {
+        json!({"name": name, "main": main, "loaded": true,
+               "generator": "normal", "gamemode": gamemode,
+               "difficulty": "normal", "pvp": true,
+               "autoload": true, "players": 1,
+               "spawn": [0.5, 64.0, 0.5], "seed": 42})
+    }
+
+    unsafe extern "C" fn fake_log(
+        _level: *const c_char, _msg: *const c_char,
+    ) {}
+
+    unsafe extern "C" fn fake_call(
+        call: *const c_char, args: *const c_char,
+    ) -> *const c_char {
+        let call = CStr::from_ptr(call).to_str().unwrap().to_string();
+        let args: Json = serde_json::from_str(
+            CStr::from_ptr(args).to_str().unwrap())
+            .unwrap_or(json!({}));
+        let mut guard = FAKE.lock().unwrap();
+        let st = guard.as_mut().unwrap();
+        st.calls.push(call.clone());
+        let out: Json = match call.as_str() {
+            "data_dir" => json!({
+                "path": st.data_dir.to_string_lossy()}),
+            "config.get" => json!({}),
+            "kv.get" => json!({"value": st.kv
+                .get(args["key"].as_str().unwrap_or(""))
+                .cloned().unwrap_or(json!(null))}),
+            "kv.set" => {
+                st.kv.insert(
+                    args["key"].as_str().unwrap_or("").into(),
+                    args["value"].clone());
+                json!({"ok": true})
+            }
+            "files.read" => {
+                let path = st.data_dir
+                    .join(args["path"].as_str().unwrap_or(""));
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => json!({"content": content}),
+                    Err(e) => json!({"error": e.to_string()}),
+                }
+            }
+            "files.write" => {
+                let path = st.data_dir
+                    .join(args["path"].as_str().unwrap_or(""));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(
+                    &path, args["content"].as_str().unwrap_or(""));
+                json!({"ok": true})
+            }
+            "files.exists" => {
+                let path = st.data_dir
+                    .join(args["path"].as_str().unwrap_or(""));
+                json!({"exists": path.exists()})
+            }
+            "worlds.list" => json!({"worlds": st.worlds}),
+            "worlds.info" => {
+                let name = args["name"].as_str().unwrap_or("");
+                st.worlds.iter()
+                    .find(|w| s(w, "name") == name)
+                    .cloned().unwrap_or(json!({"error": "no"}))
+            }
+            "worlds.create" => {
+                let name = args["name"].as_str().unwrap_or("");
+                st.worlds.push(fake_world(name, false, "survival"));
+                json!({"ok": true})
+            }
+            "worlds.teleport" | "worlds.load" | "worlds.unload"
+            | "worlds.delete" | "worlds.clone" | "worlds.set"
+            | "inventory.clear" | "inventory.set_item"
+            | "player.set_gamemode" | "player.set_xp"
+            | "player.send_message" | "services.register" =>
+                json!({"ok": true}),
+            "players.list" => json!({"players": [{"name": "Steve"}]}),
+            "player.get" => json!({"name": "Steve"}),
+            "player.inventory" => json!({"inventory": {
+                "slots": [{"item": "minecraft:stone", "count": 5}],
+                "armor": [], "offhand": []}}),
+            "player.xp" => json!({"total": 42}),
+            "player.has_permission" => json!({"result": true}),
+            "player.send_form" => json!({"form_id": 7}),
+            _ => json!({"error": format!("unknown call {call}")}),
+        };
+        CString::new(out.to_string()).unwrap().into_raw()
+    }
+
+    struct Harness {
+        vtable: VTable,
+        plugin: *mut c_void,
+        root: PathBuf,
+    }
+
+    impl Harness {
+        fn command(&mut self, args: &[&str]) -> String {
+            let name = CString::new("mw").unwrap();
+            let sender = CString::new(json!({
+                "name": "Steve", "op": true,
+                "position": {"x": 1.5, "y": 64.0, "z": 1.5},
+            }).to_string()).unwrap();
+            let args_json = CString::new(
+                json!(args).to_string()).unwrap();
+            unsafe {
+                let ptr = (self.vtable.handle_command.unwrap())(
+                    self.plugin, name.as_ptr(),
+                    sender.as_ptr(), args_json.as_ptr());
+                let text = CStr::from_ptr(ptr)
+                    .to_str().unwrap().to_string();
+                (self.vtable.free_string.unwrap())(
+                    self.plugin, ptr);
+                let parsed: Json =
+                    serde_json::from_str(&text).unwrap();
+                parsed["message"].as_str().unwrap_or("")
+                    .to_string()
+            }
+        }
+        fn event(&mut self, name: &str, data: Json) {
+            let n = CString::new(name).unwrap();
+            let phase = CString::new("before").unwrap();
+            let payload = CString::new(data.to_string()).unwrap();
+            unsafe {
+                let ptr = (self.vtable.handle_event.unwrap())(
+                    self.plugin, n.as_ptr(), phase.as_ptr(),
+                    payload.as_ptr());
+                (self.vtable.free_string.unwrap())(
+                    self.plugin, ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn fake_host_single_file_smoke() {
+        let root = std::env::temp_dir().join(format!(
+            "mw-singlefile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_nanos()));
+        let data_dir = root.join("plugins/multiworld/data");
+        // Legacy KV from a pre-single-file install.
+        let mut kv = HashMap::new();
+        kv.insert("portals".to_string(), json!([{
+            "name": "legacy", "world": "world",
+            "x": 100.5, "y": 64.0, "z": 100.5, "radius": 1.5,
+            "target_world": "plots"}]));
+        kv.insert("inv:steve:plots".to_string(), json!({
+            "slots": [{"item": "minecraft:diamond", "count": 3}],
+            "armor": [], "offhand": [], "xp_total": 9}));
+        kv.insert("lastworld:steve".to_string(), json!("world"));
+        *FAKE.lock().unwrap() = Some(FakeState {
+            data_dir: data_dir.clone(),
+            kv,
+            worlds: vec![
+                fake_world("world", true, "survival"),
+                fake_world("plots", false, "creative"),
+            ],
+            calls: Vec::new(),
+        });
+
+        let host = Box::leak(Box::new(HostApi {
+            abi_version: ABI_VERSION,
+            log: fake_log,
+            host_call: fake_call,
+        }));
+        let mut vtable: VTable = unsafe { std::mem::zeroed() };
+        let mut plugin: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            velors_plugin_init(host, &mut vtable, &mut plugin)
+        };
+        assert_eq!(rc, 0);
+        let mut h = Harness { vtable, plugin, root: root.clone() };
+        unsafe {
+            let ptr = (h.vtable.on_load.unwrap())(h.plugin);
+            let text = CStr::from_ptr(ptr).to_str().unwrap()
+                .to_string();
+            (h.vtable.free_string.unwrap())(h.plugin, ptr);
+            assert!(text.contains("\"mw\""), "commands: {text}");
+            (h.vtable.on_enable.unwrap())(h.plugin);
+        }
+
+        // Folder bootstrap: config.toml + data/inventories.
+        let plugin_dir = root.join("plugins/multiworld");
+        let config = std::fs::read_to_string(
+            plugin_dir.join("config.toml")).unwrap();
+        assert_eq!(config, DEFAULT_CONFIG_TOML);
+        assert!(plugin_dir.join("data/inventories").is_dir());
+        // KV portals migrated into data/portals.json.
+        let portals: Json = serde_json::from_str(
+            &std::fs::read_to_string(
+                data_dir.join("portals.json")).unwrap()).unwrap();
+        assert_eq!(portals["version"], 1);
+        assert_eq!(portals["portals"][0]["name"], "legacy");
+
+        // Commands all still work.
+        assert!(h.command(&["help"]).contains("/mw list"));
+        assert!(h.command(&["list"]).contains("plots"));
+        assert!(h.command(&["create", "arena", "flat"])
+            .contains("arena"));
+        assert!(h.command(&["info", "plots"]).contains("plots"));
+        assert!(h.command(&["who", "world"]).contains("world"));
+        assert!(h.command(&["where"]).contains("Steve"));
+        assert!(h.command(&["set", "plots", "pvp", "false"])
+            .contains("pvp"));
+        assert!(h.command(&["setspawn", "world"])
+            .contains("Spawn"));
+        assert!(h.command(&["load", "plots"]).contains("loaded"));
+        assert!(h.command(&["clone", "plots", "plots2"])
+            .contains("cloned"));
+        assert!(h.command(&["form"]).is_empty());
+        assert!(h.command(&["reload"]).contains("reloaded"));
+        assert!(h.command(&["portal", "list"])
+            .contains("legacy"));
+
+        // Portal create writes data/portals.json.
+        assert!(h.command(&["portal", "create", "hub", "plots"])
+            .contains("hub"));
+        let portals: Json = serde_json::from_str(
+            &std::fs::read_to_string(
+                data_dir.join("portals.json")).unwrap()).unwrap();
+        assert_eq!(portals["portals"].as_array().unwrap().len(), 2);
+
+        // Teleport swaps inventory group: world-group inventory
+        // saved to its file; plots inventory migrated from KV.
+        assert!(h.command(&["tp", "plots"]).contains("plots"));
+        let saved_world: Json = serde_json::from_str(
+            &std::fs::read_to_string(data_dir
+                .join("inventories/steve__world.json"))
+                .unwrap()).unwrap();
+        assert_eq!(saved_world["version"], 1);
+        assert_eq!(saved_world["slots"][0]["item"],
+                   "minecraft:stone");
+        assert_eq!(saved_world["xp_total"], 42);
+        let saved_plots: Json = serde_json::from_str(
+            &std::fs::read_to_string(data_dir
+                .join("inventories/steve__plots.json"))
+                .unwrap()).unwrap();
+        assert_eq!(saved_plots["slots"][0]["item"],
+                   "minecraft:diamond");
+        // lastworld persisted in data/, not KV.
+        let last: Json = serde_json::from_str(
+            &std::fs::read_to_string(
+                data_dir.join("lastworld.json")).unwrap())
+            .unwrap();
+        assert_eq!(last["players"]["steve"], "plots");
+
+        // Walk-in portal at Steve's position (1.5,64,1.5 in
+        // plots -> world): create then step into it.
+        assert!(h.command(&["portal", "create", "back", "world"])
+            .contains("back"));
+        h.event("player.move", json!({
+            "player": {"name": "Steve", "op": true},
+            "to_position": [1.5, 64.0, 1.5],
+        }));
+        let last: Json = serde_json::from_str(
+            &std::fs::read_to_string(
+                data_dir.join("lastworld.json")).unwrap())
+            .unwrap();
+        assert_eq!(last["players"]["steve"], "world");
+
+        // Portal remove + delete two-step + unload.
+        assert!(h.command(&["portal", "remove", "back"])
+            .contains("removed"));
+        assert!(h.command(&["delete", "arena"])
+            .contains("confirm"));
+        assert!(h.command(&["delete", "arena", "confirm"])
+            .contains("deleted"));
+        assert!(h.command(&["unload", "plots"])
+            .contains("unloaded"));
+        assert!(h.command(&["spawn", "world"])
+            .contains("world"));
+
+        unsafe {
+            (h.vtable.on_disable.unwrap())(h.plugin);
+            (h.vtable.destroy.unwrap())(h.plugin);
+        }
+        let _ = std::fs::remove_dir_all(&h.root);
+    }
+}

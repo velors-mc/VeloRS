@@ -1,110 +1,64 @@
-/* velors Plugin Store: direct download of a ready-to-install plugin package.
-   The button carries the plugin's package file list; on click the files are
-   fetched and packed into a .zip right here in the browser, so the visitor
-   downloads the plugin itself instead of being sent to GitHub. */
+/* velors Plugin Store: single-file plugin download.
+   Every store plugin downloads as ONE ready-to-install file:
+   a native library (multiworld.so on Linux, multiworld.dll on
+   Windows), a portable wasm module (multiworld.wasm), or a single
+   script file (scorehud.php, showcase.py).
+   The visitor drops that one file into plugins/ and restarts.
+   No archive is ever built in the browser and no archive is
+   offered as a download or as an install method.
+   A binary may be stored base64-encoded in the repository
+   (libmultiworld.so.b64); it is decoded here and saved under its
+   real single-file name (multiworld.so). */
 (function () {
   'use strict';
-  var CRC = null;
-  function crc32(bytes) {
-    if (!CRC) {
-      CRC = new Int32Array(256);
-      for (var n = 0; n < 256; n++) {
-        var c = n;
-        for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        CRC[n] = c;
-      }
-    }
-    var crc = -1;
-    for (var i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ CRC[(crc ^ bytes[i]) & 0xff];
-    return (crc ^ -1) >>> 0;
+
+  function save(blob, name) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
-  function zipStore(files) {
-    var enc = new TextEncoder(), chunks = [], central = [], offset = 0;
-    files.forEach(function (f) {
-      var name = enc.encode(f.path), data = f.data, crc = crc32(data);
-      var head = new DataView(new ArrayBuffer(30));
-      head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true);
-      head.setUint16(6, 0x0800, true); head.setUint16(8, 0, true);
-      head.setUint32(14, crc, true);
-      head.setUint32(18, data.length, true); head.setUint32(22, data.length, true);
-      head.setUint16(26, name.length, true);
-      chunks.push(new Uint8Array(head.buffer), name, data);
-      var cen = new DataView(new ArrayBuffer(46));
-      cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true);
-      cen.setUint16(6, 20, true); cen.setUint16(8, 0x0800, true);
-      cen.setUint32(16, crc, true);
-      cen.setUint32(20, data.length, true); cen.setUint32(24, data.length, true);
-      cen.setUint16(28, name.length, true); cen.setUint32(42, offset, true);
-      central.push(new Uint8Array(cen.buffer), name);
-      offset += 30 + name.length + data.length;
-    });
-    var cenSize = central.reduce(function (s, c) { return s + c.length; }, 0);
-    var end = new DataView(new ArrayBuffer(22));
-    end.setUint32(0, 0x06054b50, true);
-    end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
-    end.setUint32(12, cenSize, true); end.setUint32(16, offset, true);
-    return new Blob(chunks.concat(central, [new Uint8Array(end.buffer)]),
-                    { type: 'application/zip' });
+
+  function decodeBase64(text) {
+    var bin = atob(text.replace(/\s+/g, ''));
+    var data = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    return new Blob([data], { type: 'application/octet-stream' });
   }
-  function installNote(p) {
-    return p.name + ' ' + p.version + ' for velors\n\n' +
-      'Install: unzip this package and copy the "' + p.folder + '" folder into ' +
-      'your velors server\'s plugins/ directory, then start (or restart) the ' +
-      'server. No compiling needed - the package is ready to run.\n';
-  }
-  document.querySelectorAll('[data-plugin-download]').forEach(function (btn) {
+
+  /* Buttons rendered by the plugin-page generator:
+     <button data-plugin-file='{"name":"multiworld.so",
+       "url":"https://raw.githubusercontent.com/.../libmultiworld.so.b64",
+       "encoding":"base64"}'>Download multiworld.so</button>
+     encoding is "base64" for binaries stored encoded in the repo
+     and omitted for plain single files (.py / .php / raw .so). */
+  document.querySelectorAll('[data-plugin-file]').forEach(function (btn) {
     btn.addEventListener('click', function (ev) {
       ev.preventDefault();
-      if (btn.dataset.busy) return;
-      var p;
-      try { p = JSON.parse(btn.dataset.pluginDownload); } catch (e) { return; }
-      var label = btn.textContent;
-      btn.dataset.busy = '1'; btn.textContent = 'Preparing download…';
-      var jobs = p.files.map(function (path) { return { path: path, optional: false }; })
-        .concat((p.optional || []).map(function (path) {
-          return { path: path, optional: true };
-        }));
-      Promise.all(jobs.map(function (job) {
-        return fetch(p.base + job.path).then(function (r) {
-          if (!r.ok) {
-            /* Optional files (e.g. a platform binary not published yet)
-               are skipped instead of failing the whole package. */
-            if (job.optional) return null;
-            throw new Error(job.path + ' ' + r.status);
-          }
-          return r.arrayBuffer();
-        }).then(function (buf) {
-          if (!buf) return null;
-          /* Compiled binaries ship base64-encoded in the repo
-             (libmultiworld.so.b64); decode them back to the real
-             binary inside the package. */
-          if (job.path.slice(-4) === '.b64') {
-            var bin = atob(new TextDecoder().decode(buf)
-              .replace(/\s+/g, ''));
-            var data = new Uint8Array(bin.length);
-            for (var i = 0; i < bin.length; i++) {
-              data[i] = bin.charCodeAt(i);
-            }
-            return { path: p.folder + '/' + job.path.slice(0, -4),
-                     data: data };
-          }
-          return { path: p.folder + '/' + job.path,
-                   data: new Uint8Array(buf) };
-        }).catch(function (e) { if (job.optional) return null; throw e; });
-      })).then(function (files) {
-        files = files.filter(Boolean);
-        files.push({ path: p.folder + '/INSTALL.txt',
-                     data: new TextEncoder().encode(installNote(p)) });
-        var url = URL.createObjectURL(zipStore(files));
-        var a = document.createElement('a');
-        a.href = url; a.download = p.folder + '-' + p.version + '.zip';
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-        btn.textContent = 'Downloaded ✓';
+      if (btn.disabled || btn.dataset.busy) return;
+      var f;
+      try { f = JSON.parse(btn.dataset.pluginFile); } catch (e) { return; }
+      if (!f || !f.url || !f.name) return;
+      var label = btn.innerHTML;
+      btn.dataset.busy = '1';
+      btn.textContent = 'Downloading ' + f.name + '…';
+      fetch(f.url).then(function (r) {
+        if (!r.ok) throw new Error(f.name + ' ' + r.status);
+        return f.encoding === 'base64' ? r.text() : r.blob();
+      }).then(function (body) {
+        save(f.encoding === 'base64' ? decodeBase64(body) : body, f.name);
+        btn.textContent = 'Downloaded ' + f.name + ' ✓';
       }).catch(function () {
         btn.textContent = 'Download failed — try again';
       }).then(function () {
-        setTimeout(function () { btn.textContent = label; delete btn.dataset.busy; }, 3000);
+        setTimeout(function () {
+          btn.innerHTML = label;
+          delete btn.dataset.busy;
+        }, 3000);
       });
     });
   });

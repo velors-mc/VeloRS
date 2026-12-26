@@ -54,6 +54,7 @@
 <div class="btns"><a class="btn primary" href="#quickstart"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-play"></use></svg>Quick start</a><a class="btn" href="../plugins/"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-package"></use></svg>Plugin Store</a><a class="btn" href="https://github.com/velors-mc/VeloRS/tree/main/examples/plugins" rel="noopener"><svg class="ic ic-btn" aria-hidden="true" focusable="false"><use href="#px-code"></use></svg>Examples on GitHub</a></div>
 <div class="docs-layout"><aside class="docs-toc" aria-label="Documentation contents"><b>On this page</b><nav>
 <a href="#overview">Overview</a>
+<a href="#install">Install a plugin</a>
 <a href="#languages">Choose a language</a>
 <a href="#quickstart">Quick start</a>
 <a href="#manifest">Plugin folder &amp; manifest</a>
@@ -80,14 +81,69 @@
 <a href="#faq">FAQ</a>
 </nav></aside><div class="docs-body">
 <h2 id="overview"><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-zap"></use></svg>Overview</h2>
-<p>A velors plugin is a folder in <code>plugins/</code> with a <code>velors-plugin.toml</code> manifest and an entry file. Subprocess plugins (Python, Go, PHP) talk to the server over JSON-RPC pipes: they are crash-isolated and hot-reloadable. Rust plugins are native libraries with typed events and direct function calls — the fastest option.</p>
+<p>A velors plugin is <strong>one file</strong> in <code>plugins/</code> — a wasm <code>.wasm</code> (every OS), native <code>.so</code>/<code>.dll</code>, or a single <code>.py</code>/<code>.php</code> — or a folder with a <code>velors-plugin.toml</code> manifest. Either way it creates its own <code>plugins/&lt;id&gt;/</code> config/data folder on first load. Subprocess plugins (Python, Go, PHP) talk to the server over JSON-RPC pipes: they are crash-isolated and hot-reloadable. Rust plugins are native libraries with typed events and direct function calls — the fastest option.</p>
 <div class="grid">
 <div class="card"><h3>Events</h3><p>223-event catalog (Paper + PocketMine-MP audit), before/after phases, priorities, cancellation and mutation — introspectable at runtime with <code>/plugins events</code>.</p></div>
 <div class="card"><h3>Commands</h3><p>Typed, server-validated arguments, aliases, permission nodes, console support and client autocomplete out of the box.</p></div>
 <div class="card"><h3>Bedrock UI</h3><p>Simple/modal/custom forms with answer callbacks, per-player sidebar, boss bars, toasts and custom JSON UI via resource pack.</p></div>
 <div class="card"><h3>Custom mob AI</h3><p>Register AI profiles as data, spawn mobs with your AI, a donor mob's AI, or no AI — even with vanilla mob AI switched off.</p></div>
 </div>
-<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-smartphone"></use></svg><strong>Platform note:</strong> plugins are desktop-only today. The Android APK has no Python/PHP interpreter and subprocess execution is restricted; the server logs this and keeps running. <code>server.capabilities</code> reports the platform to plugins.</div>
+<div class="note"><svg class="ic ic-note" aria-hidden="true" focusable="false"><use href="#px-smartphone"></use></svg><strong>Platform note:</strong> on Android only <strong>WASM</strong> plugins run (no Python/PHP interpreter in the APK, subprocess restricted, native loading guarded off unless <code>VELORS_ALLOW_NATIVE_ANDROID=1</code>). On desktop every form runs. <code>server.capabilities</code> reports the platform to plugins.</div>
+<h2 id="install">Install a plugin</h2>
+<p><strong>Download the one plugin file, drop it into <code>plugins/</code>, restart the server.</strong> That is the whole install. The plugin creates its own <code>plugins/&lt;id&gt;/</code> folder on first load, with <code>config.toml</code> (from its built-in defaults) and <code>data/</code> for its files — you never create folders or unpack anything by hand.</p>
+<div class="tblwrap"><table><tr><th>What you have</th><th>Install</th></tr>
+<tr><td>Native single file — <code>multiworld.so</code> (Linux) / <code>multiworld.dll</code> (Windows)</td><td>Copy the file for your OS into <code>plugins/</code>, restart.</td></tr>
+<tr><td>Wasm single file — <code>multiworld.wasm</code> (every OS)</td><td>Copy the one <code>.wasm</code> file into <code>plugins/</code>, restart. Same file on Linux, Windows and anywhere velors runs wasm plugins.</td></tr>
+<tr><td>Script single file — <code>scorehud.php</code>, <code>showcase.py</code></td><td>Copy the one file into <code>plugins/</code>, restart. Needs <code>php</code> 8+ / <code>python3</code> on the host.</td></tr>
+<tr><td>Plugin folder — <code>plugins/hello-python/</code> with <code>velors-plugin.toml</code> inside</td><td>Copy the whole folder into <code>plugins/</code>, restart. Folder plugins keep working exactly as before.</td></tr>
+<tr><td>Packed archive</td><td>Not an install method. velors never loads a plugin out of an archive, and the Plugin Store never downloads one — every store plugin is the single ready file above. If someone sends you an archive, ask them for the plugin file itself.</td></tr>
+</table></div>
+<p>Every Plugin Store download is that single ready file: the card's <strong>Download</strong> button opens the plugin page, and the download button there saves the file itself (<code>.so</code> / <code>.dll</code> / <code>.wasm</code> / <code>.py</code> / <code>.php</code>) — no extra steps between download and <code>plugins/</code>.</p>
+<h3>Make your own single-file plugin</h3>
+<p>The <a href="../tools/#single-file">Tools page</a> builds one for you: Python/PHP are packaged into a single file in your browser; Rust gets a ready project plus a one-click GitHub Actions workflow that compiles and publishes the <code>.so</code> / <code>.dll</code> / <code>.wasm</code> (Rust cannot honestly be compiled inside a browser). By hand, the shapes are:</p>
+<p><strong>Python — one <code>hello.py</code>:</strong> the manifest rides in a comment header at the top of the file, the SDK is inlined above your code, and the loader does the rest.</p>
+<pre><code># velors-plugin: {"id":"hello","name":"Hello","version":"1.0.0","api":"0.1","capabilities":["chat.send"],"default_config":""}
+
+# …velors.py SDK inlined here by the Tools packager…
+
+class Hello(Plugin):
+    @on("player.chat")
+    def chat(self, e):
+        if e.message == "ping":
+            e.player.send_message("pong!")
+
+if __name__ == "__main__":
+    Hello().run()</code></pre>
+<p><strong>PHP — one <code>hello.php</code>:</strong> same idea, manifest in a block comment, <code>Velors.php</code> inlined after <code>&lt;?php</code>.</p>
+<pre><code>&lt;?php
+// velors-plugin: {"id":"hello","name":"Hello","version":"1.0.0","api":"0.1","capabilities":["chat.send"],"default_config":""}
+
+// …Velors.php SDK inlined here by the Tools packager…
+
+final class Hello extends PluginBase {
+    #[On("player.chat")]
+    public function chat($e): void {
+        if ($e-&gt;message === "ping") $e-&gt;player-&gt;sendMessage("pong!");
+    }
+}
+(new Hello())-&gt;run();</code></pre>
+<p><strong>Rust — one <code>hello.so</code> / <code>hello.dll</code> / <code>hello.wasm</code>:</strong> a <code>cdylib</code> crate against the Rust SDK; the manifest is embedded by <code>export_plugin!</code>, so the compiled library is the whole plugin.</p>
+<pre><code>use velors_plugin_sdk::*;
+
+#[derive(Default)]
+struct Hello;
+
+impl Plugin for Hello {
+    fn on_enable(&mut self, ctx: &mut Context) { ctx.log("enabled"); }
+}
+
+export_plugin!(Hello, descriptor = r#"{"id":"hello","name":"Hello","version":"1.0.0","api":"0.1","capabilities":["chat.send"],"default_config":""}"#);
+// cargo build --release
+// copy target/release/libhello.so  →  plugins/hello.so   (Linux)
+// copy target/release/hello.dll    →  plugins/hello.dll  (Windows)
+// cargo build --release --target wasm32-unknown-unknown
+// copy target/wasm32-unknown-unknown/release/hello.wasm  →  plugins/hello.wasm  (every OS)</code></pre>
+<p><strong>Go</strong> plugins ship as one compiled binary the same way (<code>go build -o hello .</code>, drop <code>hello</code> into <code>plugins/</code>), and a plain folder with <code>velors-plugin.toml</code> + entry file remains fully supported for every language — see <em>Plugin folder &amp; manifest</em> below. Whichever shape you pick, first load creates <code>plugins/&lt;id&gt;/config.toml</code> and <code>plugins/&lt;id&gt;/data/</code> automatically.</p>
 <h2 id="languages"><svg class="ic ic-head" aria-hidden="true" focusable="false"><use href="#px-code"></use></svg>Choose a language</h2>
 <div class="tblwrap"><table>
 <tr><th>Language</th><th>Transport</th><th>Runs on</th><th>Crash isolation</th><th>Hot reload</th><th>Good for</th></tr>

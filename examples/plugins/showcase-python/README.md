@@ -12,7 +12,7 @@ The official velors Plugin API showcase, written in Python. One plugin demonstra
 
 ## Install
 
-Copy the `examples/plugins/showcase-python/` folder into your velors `plugins/` directory and start the server. Requires Python 3 on the host (velors runs Python plugins as subprocesses).
+**One line:** download `showcase.py`, drop it into `plugins/`, restart — done. The manifest and Python SDK are embedded in that one file; on first load the server creates `plugins/showcase/` (`config.toml` + `data/`, including `data/ui-pack/` for `/showcase ui`) automatically. No zip, no sidecar files. (The folder form — copy `examples/plugins/showcase-python/` into `plugins/` — still works.) Requires Python 3 on the host.
 
 ## Commands
 
