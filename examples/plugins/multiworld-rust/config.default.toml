@@ -1,6 +1,23 @@
 # MultiWorld (official velors plugin) — config.toml
-# Edit, then run /mw reload in game/console (no restart needed).
+#
+# This file is created for you on first load, inside the
+# plugin's own folder:
+#
+#   plugins/multiworld.wasm/.so/.dll <- the single file you install
+#   plugins/multiworld/          <- created automatically
+#     config.toml                <- this file (edit freely)
+#     data/
+#       portals.json             <- portals made in game
+#       inventories/             <- per-world-group inventories
+#       lastworld.json           <- last world of each player
+#
+# Edit, then run /mw reload in game/console (no restart needed
+# for config changes; installing/updating the .so/.dll itself
+# needs a restart).
 
+# ----------------------------------------------------------------
+# Player access
+# ----------------------------------------------------------------
 # Open these subcommands to regular (non-op) players.
 # Permission nodes multiworld.list / multiworld.tp /
 # multiworld.form still work when these are false.
@@ -8,32 +25,40 @@ allow_player_list = true
 allow_player_tp = true
 allow_player_form = true
 
-# /mw tp to an unloaded world loads it first.
+# ----------------------------------------------------------------
+# Worlds
+# ----------------------------------------------------------------
+# /mw tp (and portals / form) to an unloaded world loads it first.
 auto_load_on_tp = true
 
 # Apply the destination world's gamemode to the player on
 # teleport (in case the core does not do it itself).
 apply_world_gamemode = true
 
-# Separate inventory per world group (see [inventory_groups]).
+# Defaults for /mw create when an option is not given on the
+# command line. generator: normal | flat | void | nether | end
+# gamemode: survival | creative | adventure | spectator
+# difficulty: peaceful | easy | normal | hard
+default_generator = "normal"
+default_gamemode = "survival"
+default_difficulty = "normal"
+default_pvp = true
+default_autoload = true
+
+# ----------------------------------------------------------------
+# Separate inventories per world group
+# ----------------------------------------------------------------
 # Worlds that share a group share one inventory; a world in no
-# group is its own group. Saved inventories live in the plugin
-# KV store (data/kv.json). NOTE: item meta/NBT (durability,
-# enchantments, custom names) is not exposed by the plugin API
-# read side, so a swapped stack keeps item id + count only.
+# group is its own group. Saved inventories live in
+# data/inventories/<player>__<group>.json inside this plugin's
+# folder. NOTE: item meta/NBT (durability, enchantments, custom
+# names) is not exposed by the plugin API read side, so a
+# swapped stack keeps item id + count only.
 separate_inventories = true
 # Also swap XP total with the inventory group.
 separate_xp = true
 # Also swap health/food with the inventory group.
 separate_health_food = false
-
-# Default generator for /mw create when none is given:
-# normal | flat | void | nether | end
-default_generator = "normal"
-
-# Seconds a player must wait between portal teleports
-# (stops bounce loops when two portals face each other).
-portal_cooldown_seconds = 3
 
 # Inventory groups: group name = [worlds sharing one inventory].
 # Example (uncomment and rename to your worlds):
@@ -41,10 +66,24 @@ portal_cooldown_seconds = 3
 # survival = ["world", "world_nether", "world_the_end"]
 # creative = ["plots", "build"]
 
-# Walk-in portals: stepping within `radius` blocks of (x,y,z)
-# in `world` teleports the player to `target_world`'s spawn
-# (or to tx/ty/tz when given). Portals can also be created
-# in game with /mw portal create — those are stored in KV.
+# ----------------------------------------------------------------
+# Walk-in portals
+# ----------------------------------------------------------------
+# Master switch for portal triggering (creation still works).
+portals_enabled = true
+# Seconds a player must wait between portal teleports
+# (stops bounce loops when two portals face each other).
+portal_cooldown_seconds = 3
+# Default radius (blocks) for /mw portal create when none given.
+portal_default_radius = 1.5
+# Send the "teleported" message when a portal triggers.
+portal_message = true
+
+# Portals defined here: stepping within `radius` blocks of
+# (x,y,z) in `world` teleports the player to `target_world`'s
+# spawn (or to tx/ty/tz when given). Portals can also be created
+# in game with /mw portal create — those are stored in
+# data/portals.json, not here.
 # [[portals]]
 # name = "to-plots"
 # world = "world"
@@ -57,8 +96,11 @@ portal_cooldown_seconds = 3
 # ty = 65.0
 # tz = 0.5
 
-# Messages. Placeholders: {world} {player} {name} {error}
-# {count} {group}. Bedrock section-sign colour codes work.
+# ----------------------------------------------------------------
+# Messages
+# ----------------------------------------------------------------
+# Placeholders: {world} {player} {name} {error} {count} {group}.
+# Bedrock section-sign colour codes work.
 [messages]
 prefix = "§6[MultiWorld]§r "
 no_permission = "§cYou do not have permission for that."
@@ -71,13 +113,14 @@ loaded = "World §a{world}§r loaded."
 unloaded = "World §a{world}§r unloaded."
 deleted = "World §a{world}§r deleted."
 cloned = "World §a{world}§r cloned to §a{name}§r."
+imported = "World §a{world}§r imported from {name} ({count} chunks). /mw tp {world} to visit it."
+import_main_confirm = "§c{error} Run §f/mw import-main {name} confirm§c within 60s."
+import_main_staged = "§e{error}"
+importing = "§e{error}"
 delete_confirm = "§cThis permanently deletes world '{world}' ({count} player(s) inside). Run §f/mw delete {world} confirm§c within 60s to confirm."
 spawn_set = "Spawn of §a{world}§r set to your position."
 set_done = "§a{world}§r: {name} = {count}."
 reloaded = "MultiWorld config reloaded."
-imported = "World §a{world}§r imported from {name} ({count} chunks). /mw tp {world} to visit it."
-import_main_confirm = "§c{error} Run §f/mw import-main {name} confirm§c within 60s."
-import_main_staged = "§e{error}"
 portal_created = "Portal §a{name}§r created -> §a{world}§r."
 portal_removed = "Portal §a{name}§r removed."
 form_title = "Travel to a world"

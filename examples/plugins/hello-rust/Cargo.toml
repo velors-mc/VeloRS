@@ -11,3 +11,5 @@ velors-plugin-sdk = { path = "../../../sdk/rust" }
 
 [profile.release]
 panic = "unwind"
+
+[workspace]

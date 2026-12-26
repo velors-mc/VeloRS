@@ -11,10 +11,15 @@ description = "Official velors MultiWorld plugin (Rust native cdylib): create/lo
 
 [lib]
 name = "multiworld"
-crate-type = ["cdylib"]
+# cdylib is the shipped single file (multiworld.so on Linux,
+# multiworld.dll on Windows); rlib lets `cargo test` run the
+# descriptor + fake-host smoke tests.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 velors-plugin-sdk = { path = "../../../sdk/rust" }
 
 [profile.release]
 panic = "unwind"
+strip = "symbols"
+codegen-units = 1

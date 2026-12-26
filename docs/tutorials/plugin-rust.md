@@ -142,5 +142,7 @@ Native handlers are timed: over the manifest deadline (default
 250 ms, cap 1000 ms) the watchdog logs the stuck handler, the
 result is discarded and a strike counts (3 = auto-disable). A
 handler that never returns still freezes the server — trusted
-code. Desktop only (no Android transport yet — see
-../PLUGINS.md).
+code. The same source also builds as a sandboxed single-file
+WASM plugin (`scripts/build-wasm-plugin.sh <crate-dir>`, see
+../PLUGINS.md): fuel-capped, hot-reloadable, and the transport
+that runs on Android.

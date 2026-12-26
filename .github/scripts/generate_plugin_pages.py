@@ -17,18 +17,84 @@ REQUIRED = ["slug","name","author","description","category","language","version"
 
 def esc(s): return html.escape(str(s), quote=True)
 
-def download_btn(p, cls, label):
-    """Direct ready-to-install .zip download on the page (no GitHub trip).
-    Falls back to the repository link when no package file list is registered."""
-    pkg = p.get("package") or {}
-    if pkg.get("files") and pkg.get("base"):
-        d = {"name": p["name"], "version": p["version"],
-             "folder": pkg.get("folder") or p["slug"],
-             "base": pkg["base"], "files": pkg["files"]}
-        if pkg.get("optional"): d["optional"] = pkg["optional"]
-        return (f'<button type="button" id="download" class="{cls}" '
-                f'data-plugin-download="{esc(json.dumps(d))}">{label}</button>')
-    return f'<a class="{cls}" href="{esc(p.get("download_url") or p["repository"])}" rel="noopener">{label}</a>'
+DL_ICON = ('<svg class="ic" aria-hidden="true" focusable="false">'
+           '<use href="#px-download"></use></svg>')
+
+def download_files(p):
+    """Registered single files for this plugin, ready ones first."""
+    dl = p.get("download") or {}
+    files = dl.get("files") or []
+    return sorted(files, key=lambda f: not f.get("ready", True))
+
+def download_btns(p):
+    """One direct single-file download button per platform file.
+
+    The saved file is the plugin itself (multiworld.so / .dll / .wasm,
+    scorehud.php, showcase.py): plugin-download.js fetches it --
+    decoding base64-stored binaries back to the real file -- and
+    saves it under its real name. A file whose build has not landed
+    yet (ready: false) renders disabled instead of downloading
+    something broken. Falls back to the plugin page anchor when no
+    single file is registered at all."""
+    files = download_files(p)
+    if not files:
+        return (f'<a id="download" class="btn primary" '
+                f'href="{esc(p.get("download_url") or p["repository"])}" '
+                f'rel="noopener">{DL_ICON}Download {esc(p["name"])}</a>')
+    out, anchored = [], False
+    for f in files:
+        label = f'{DL_ICON}Download {esc(f["name"])}'
+        if f.get("label") and len(files) > 1:
+            label += f' ({esc(f["label"])})'
+        if f.get("ready", True):
+            d = {"name": f["name"], "url": f["url"]}
+            if f.get("encoding"):
+                d["encoding"] = f["encoding"]
+            anchor = ' id="download"' if not anchored else ""
+            anchored = True
+            out.append(f'<button type="button"{anchor} class="btn primary" '
+                       f'data-plugin-file="{esc(json.dumps(d))}">{label}</button>')
+        else:
+            out.append(f'<button type="button" class="btn" disabled '
+                       f'title="Single-file build not published yet">'
+                       f'{label} — coming</button>')
+    return "\n".join(out)
+
+def install_line(p):
+    """The one-line install contract, same on every plugin page."""
+    files = download_files(p)
+    names = " / ".join(f"<code>{esc(f['name'])}</code>" for f in files) \
+        or "the plugin file"
+    return (f'<p class="mut">Install: download {names}, drop that one file '
+            f'into your server\'s <code>plugins/</code> folder and restart '
+            f'velors. The plugin creates its own '
+            f'<code>plugins/{esc(p["slug"])}/</code> config/data folder on '
+            f'first load — nothing to unpack, nothing else to copy. '
+            f'Folder plugins keep working the same way.</p>')
+
+def validate_download(p, errors):
+    """Registry contract: store downloads are single ready files."""
+    dl = p.get("download") or {}
+    if dl.get("kind") != "single-file":
+        errors.append(f"{p.get('slug', '?')}: download.kind must be single-file")
+        return
+    files = dl.get("files") or []
+    if not files:
+        errors.append(f"{p.get('slug', '?')}: download.files is empty")
+    for f in files:
+        name = str(f.get("name", ""))
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or "/" in name:
+            errors.append(f"{p.get('slug', '?')}: bad download file name {name!r}")
+        if name.lower().endswith((".zip", ".rsar", ".tar", ".gz", ".7z", ".rar")):
+            errors.append(f"{p.get('slug', '?')}: archive downloads are not "
+                          f"allowed ({name}); register the single plugin file")
+        u = urllib.parse.urlparse(str(f.get("url", "")))
+        if u.scheme != "https" or not u.netloc:
+            errors.append(f"{p.get('slug', '?')}: download url for {name} "
+                          f"must be https")
+        if f.get("encoding") not in (None, "base64"):
+            errors.append(f"{p.get('slug', '?')}: unknown encoding "
+                          f"{f.get('encoding')!r} for {name}")
 
 def raw_url(u):
     u = str(u).strip()
@@ -103,6 +169,11 @@ def md_to_html(md, base):
 
 def fetch_readme(p):
     url = raw_url(p["readme_url"])
+    # Prefer the in-repo README so a just-merged README is what the
+    # generated page snapshots (the live page still loads it live).
+    m = re.match(r"https://raw\.githubusercontent\.com/velors-mc/VeloRS/main/(.+)", url)
+    if m and (ROOT / m.group(1)).is_file():
+        return (ROOT / m.group(1)).read_text(encoding="utf-8", errors="replace"), url
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "velors-plugin-store"})
         with urllib.request.urlopen(req, timeout=20) as r:
@@ -120,6 +191,7 @@ def validate(plugins):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,48}", slug): errors.append(f"bad slug: {slug}")
         if slug in seen: errors.append(f"duplicate slug: {slug}")
         seen.add(slug)
+        validate_download(p, errors)
         for k in ("repository", "readme_url", "icon_url"):
             u = urllib.parse.urlparse(str(p.get(k, "")))
             if u.scheme != "https" or not u.netloc: errors.append(f"{slug}: {k} must be https")
@@ -193,7 +265,7 @@ def main():
 <link rel="icon" type="image/png" href="../../assets/favicon.png">
 <link rel="manifest" href="../../site.webmanifest">
 <link rel="preload" href="../../assets/fonts/minecraft-five-bold.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="../../assets/style.css?v=dl26-20251226">
+<link rel="stylesheet" href="../../assets/style.css?v=sf1-20251226">
 <script type="application/ld+json">{json.dumps(ld, ensure_ascii=False)}</script>
 </head>
 <body>{header}<main class="page"><div class="wrap">
@@ -206,10 +278,11 @@ def main():
 <p class="lead">{esc(p['description'])}</p>
 <div class="tags"><span class="tag">{esc(p['category'])}</span><span class="tag purple">{esc(p['language'])}</span><span class="tag">v{esc(p['version'])}</span><span class="tag">{esc(p['status'].title())}</span>{tags}</div>
 <div class="btns" style="justify-content:flex-start">
-{download_btn(p, "btn primary", '<svg class="ic" aria-hidden="true" focusable="false"><use href="#px-download"></use></svg>Download ' + esc(p['name']))}
+{download_btns(p)}
 <a class="btn" href="{esc(p['repository'])}" rel="noopener"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-github"></use></svg>Source</a>
 <a class="btn" href="../../docs/"><svg class="ic" aria-hidden="true" focusable="false"><use href="#px-book-open"></use></svg>Plugin API docs</a>
 </div>
+{install_line(p)}
 </div>
 </section>
 <div class="plugin-layout">
@@ -234,9 +307,9 @@ def main():
 <p class="mut small">Description loads live from the plugin owner's README; the text above is also indexed for search.</p>
 </aside>
 </div>
-</div>{footer}<script src="../../assets/header.js?v=dl26-20251226" defer></script>
-<script src="../../assets/plugin-page.js?v=dl26-20251226" defer></script>
-<script src="../../assets/plugin-download.js?v=dl26-20251226" defer></script></body>
+</div>{footer}<script src="../../assets/header.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-page.js?v=sf1-20251226" defer></script>
+<script src="../../assets/plugin-download.js?v=sf1-20251226" defer></script></body>
 </html>
 """
         out = SITE / "plugins" / slug / "index.html"

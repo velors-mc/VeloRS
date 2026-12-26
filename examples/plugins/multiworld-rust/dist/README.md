@@ -6,38 +6,79 @@ heavy feature (command tree, form UI, per-world-group
 inventories, portals) lives here — servers that do not install
 this plugin pay nothing for it.
 
-Native Rust `cdylib` (`libmultiworld.so`), built on
-`sdk/rust` (`velors-plugin-sdk`), same pattern as
+Native Rust `cdylib`, built on `sdk/rust`
+(`velors-plugin-sdk`), same pattern as
 `examples/plugins/hello-rust`.
 
-## Install
+## Install (one line)
 
-### From the prebuilt binary (Linux x86-64)
+**Download ONE file — `multiworld.wasm` (any platform),
+`multiworld.so` (Linux) or `multiworld.dll` (Windows) —
+drop it into `plugins/`, restart the server — done.**
 
-Copy these three files into `plugins/multiworld/` next to the
-server and restart:
+That is the whole install. There is no zip and no sidecar
+files: the manifest (`velors-plugin.toml`) and the default
+config are embedded in the binary itself (descriptor
+exports `velors_plugin_descriptor` /
+`velors_plugin_manifest_toml` /
+`velors_plugin_default_config_toml`, version 1). On first
+load the plugin's own folder is created automatically:
 
 ```
-plugins/multiworld/
-  libmultiworld.so      (from dist/)
-  velors-plugin.toml
-  config.default.toml   (copied to config.toml on first load)
+plugins/
+  multiworld.so            <- the single file you installed
+  multiworld/              <- created on first load
+    config.toml            <- edit me, then /mw reload
+    data/
+      portals.json         <- portals made in game
+      inventories/         <- per-world-group inventories
+        <player>__<group>.json
+      lastworld.json       <- last world of each player
 ```
+
+Everything the plugin stores lives in that folder, nowhere
+else. Data files are versioned JSON (`{"version": 1, ...}`)
+written through the sandboxed `files.*` host API. Upgrading
+from an older install that kept portals/inventories in the
+KV store migrates them into `data/` automatically on first
+use; your edited `config.toml` is never overwritten.
 
 Native plugins cannot hot-reload — installing or updating
-needs a server restart. `/mw reload` only re-reads
-`config.toml`.
+the `.so`/`.dll` needs a server restart. `/mw reload` only
+re-reads `config.toml`.
+
+### Prebuilt binaries in this repo
+
+`dist/multiworld.wasm.b64`, `dist/multiworld.so.b64` and
+`dist/multiworld.dll.b64` are
+the exact release files, base64-encoded because repo pushes
+here are text-only. Decode to get the file you install
+(`dist/SHA256SUMS.txt` has the hashes of the decoded
+files):
+
+```sh
+base64 -d dist/multiworld.so.b64 > multiworld.so    # Linux
+base64 -d dist/multiworld.dll.b64 > multiworld.dll  # Windows
+base64 -d dist/multiworld.wasm.b64 > multiworld.wasm # any platform
+```
+
+The plugin store serves the decoded `.wasm`/`.so`/`.dll` directly —
+the download is the single file, not a zip.
 
 ### From source
 
 ```sh
 cd examples/plugins/multiworld-rust
-cargo build --release
-# -> target/release/libmultiworld.so
-#    (multiworld.dll on Windows, libmultiworld.dylib on macOS;
-#     adjust [runtime] entry in velors-plugin.toml to match)
+./build-dist.sh
+# -> dist/multiworld.so + dist/multiworld.dll (+ .b64 + hashes)
 ```
 
+Or by hand: `cargo build --release` (Linux ->
+`target/release/libmultiworld.so`, rename to
+`multiworld.so`); Windows cross-build:
+`cargo build --release --target x86_64-pc-windows-gnu`
+(-> `multiworld.dll`). CI does exactly this on
+ubuntu + windows runners with the same two commands.
 Requires a Rust toolchain (`cargo`); no other dependencies —
 the SDK path dependency is `../../../sdk/rust`.
 
@@ -88,11 +129,6 @@ Examples:
 /mw set plots gamemode creative
 /mw delete arena        -> warning
 /mw delete arena confirm
-/mw import park            (imports/park.mcworld)
-/mw import city city.mcworld
-/mw tp park
-/mw import-main newmain.mcworld
-/mw import-main newmain.mcworld confirm   (then restart)
 ```
 
 ## Importing Bedrock worlds
@@ -119,6 +155,7 @@ Seed/spawn/gamemode/difficulty come from the imported world
 removes only `worlds/<name>/` — the archive in `imports/` is
 never touched.
 
+
 ## Per-world-group inventories
 
 With `separate_inventories = true` (default), travelling
@@ -134,8 +171,11 @@ survival = ["world", "world_nether", "world_the_end"]
 creative = ["plots", "build"]
 ```
 
-Saved inventories live in the plugin KV store
-(`plugins/multiworld/data/kv.json`, keys `inv:<player>:<group>`).
+Saved inventories live in the plugin's own folder:
+`plugins/multiworld/data/inventories/<player>__<group>.json`
+(versioned JSON). Older KV-stored inventories
+(`inv:<player>:<group>`) migrate into these files on first
+read.
 The old group is saved **before** teleporting and the new one
 restored only after `worlds.teleport` succeeds; if the
 inventory cannot be read, the teleport is aborted rather than
@@ -156,8 +196,8 @@ on inventory read/write) to fix; it is not faked here.
 Walk-in portals: stepping within `radius` blocks of the portal
 point teleports the player to the target world's spawn (or to
 explicit `tx/ty/tz`). Create them in game
-(`/mw portal create hub-to-plots plots 2`, stored in KV) or in
-config:
+(`/mw portal create hub-to-plots plots 2`, stored in
+`data/portals.json`) or in config:
 
 ```toml
 [[portals]]
@@ -187,13 +227,18 @@ sign/block portal *creation* — portals are points, not frames.
 
 ## Config (`config.toml`)
 
-See `config.default.toml` — every key is documented there:
-player access switches, `auto_load_on_tp`,
-`apply_world_gamemode`, separate inventory/xp/health-food,
-`default_generator`, portal cooldown, `[inventory_groups]`,
-`[[portals]]`, and `[messages]` (all player-facing text, with
-`{world} {player} {name} {error} {count}` placeholders and §
-colour codes). Edit and `/mw reload`.
+Created on first load at `plugins/multiworld/config.toml`
+from the default embedded in the binary (same text as
+`config.default.toml` in this folder). Every key is
+documented there: player access switches, `auto_load_on_tp`,
+`apply_world_gamemode`, world-create defaults
+(`default_generator/gamemode/difficulty/pvp/autoload`),
+separate inventory/xp/health-food, portal switches
+(`portals_enabled`, cooldown, default radius, message),
+`[inventory_groups]`, `[[portals]]`, and `[messages]` (all
+player-facing text, with `{world} {player} {name} {error}
+{count}` placeholders and § colour codes). Edit and
+`/mw reload`.
 
 ## For other plugins (service API)
 
@@ -214,7 +259,9 @@ existing plugin API: `player.inventory`, `inventory.clear`,
 `player.xp/set_xp`, `player.health/food`, `player.set_gamemode`,
 `player.send_form` + `form.response`, `player.move`,
 `player.join/quit/respawn`, `player.has_permission`,
-`config.get`, `kv.get/set`, `services.register`.
+`config.get`, `data_dir`, `files.read/write/exists`
+(capability `filesystem.data`, own `data/` folder only),
+`kv.get` (legacy migration read only), `services.register`.
 
 Assumptions the core side should confirm:
 
@@ -239,9 +286,11 @@ Assumptions the core side should confirm:
 اینونتوری جدا برای هر گروه دنیا (با XP)، پورتال پیاده‌روی
 (با کامند یا کانفیگ)، پرمیشن `multiworld.*` (پیش‌فرض op؛
 list/tp/form با کانفیگ برای همه باز می‌شود) و پیام‌های قابل
-تنظیم. نصب: سه فایل `dist/libmultiworld.so` +
-`velors-plugin.toml` + `config.default.toml` در
-`plugins/multiworld/` و ری‌استارت سرور. محدودیت صادقانه:
+تنظیم. نصب تک‌خطی: فقط یک فایل `multiworld.wasm` (همه پلتفرم‌ها) یا
+`multiworld.so` (لینوکس) یا `multiworld.dll` (ویندوز) رو بنداز توی `plugins/` و سرور رو
+ری‌استارت کن؛ پوشه `plugins/multiworld/` با `config.toml` و
+`data/` (پورتال‌ها، اینونتوری‌ها) خودش ساخته می‌شود — نه زیپ،
+نه فایل اضافه. محدودیت صادقانه:
 meta/NBT آیتم (دوربیلیتی، اینچنت، اسم) موقع سواپ اینونتوری
 برنمی‌گردد چون API هسته آن را نمی‌دهد؛ و اسم دنیای فعلی
 بازیکن در رکورد بازیکن نیست، پس تشخیص آن best-effort است

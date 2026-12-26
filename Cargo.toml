@@ -3,7 +3,7 @@
 # The server package stays the default member: a plain `cargo build` still
 # builds only velors and the path dependencies it names.
 [workspace]
-members = ["crates/velors-*"]
+members = ["crates/velors-*", "sdk/rust"]
 exclude = ["crates/velors-client"]
 default-members = ["."]
 resolver = "2"
@@ -84,6 +84,12 @@ sha1 = "0.10"
 sha2 = "0.10"
 toml = "0.8"
 libloading = "0.8"
+# WASM single-file plugins (src/plugin_wasm.rs): wasmi is a
+# pure-Rust interpreter (~1.2 MB stripped, measured), Android-safe,
+# fuel + memory caps. wasmtime's JIT/Cranelift would add tens
+# of MB to every binary/APK for the same host API. No `wat`
+# (binary modules only), validation stays on.
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "memory64", "auto-dispatch"] }
 
 # Desktop-only console line editing (Pumpkin-style rustyline console).
 # Excluded on Android so the APK build is completely unaffected.

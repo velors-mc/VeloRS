@@ -1,8 +1,12 @@
 //! Hello plugin (Rust, native cdylib) — the recommended path.
 //! Build: cargo build --release
-//! Then copy target/release/libhello_rust.so (hello_rust.dll on
-//! Windows) + velors-plugin.toml + config.default.toml into
-//! plugins/hello-rust/. See docs/PLUGINS.md.
+//! Then copy the ONE compiled file
+//! (target/release/libhello_rust.so, hello_rust.dll on Windows)
+//! directly into plugins/ — the descriptor below embeds the
+//! manifest + default config, and the server creates
+//! plugins/hello-rust/ (config.toml + data/) on first load.
+//! The folder form (velors-plugin.toml beside the .so in
+//! plugins/hello-rust/) keeps working too. See docs/PLUGINS.md.
 use velors_plugin_sdk::*;
 
 #[derive(Default)]
@@ -80,4 +84,19 @@ impl Plugin for Hello {
     }
 }
 
-export_plugin!(Hello);
+export_plugin!(Hello, descriptor = r#"{
+  "id": "hello-rust", "name": "Hello (Rust)", "version": "1.0.0",
+  "api": "0.1", "authors": ["EXBY"],
+  "description": "Example Rust native plugin: join/chat/block-break/command/scheduler",
+  "capabilities": ["chat.send", "player.read", "world.read",
+                   "ui.forms", "ui.scoreboard", "kv", "config",
+                   "scheduler", "filesystem.data"],
+  "commands": [{"name": "hello",
+                "description": "Say hello from the plugin",
+                "usage": "/hello [message]",
+                "permission": "hello.use",
+                "params": ["message:message:optional"]}],
+  "permissions": {"hello.use": {"default": "everyone"}},
+  "default_config": "greeting = \"salam\"\n",
+  "default_files": {"data/motd.txt": "welcome to hello-rust!\n"}
+}"#);

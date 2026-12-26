@@ -6,29 +6,31 @@ Write plugins in **Rust (recommended), Python, Go or PHP** with the
 same small API surface: register an event handler or a command in a
 few lines, no boilerplate.
 
-> **Platform headline: plugins are desktop-only today.** On Android
-> there is no Python/PHP interpreter in the APK and exec is
-> restricted (subprocess cannot run), native `.so` loading from app
-> storage is restricted and unverified on device (guarded off
-> unless `VELORS_ALLOW_NATIVE_ANDROID=1`), and the WASM transport
-> does not exist yet. The server logs this and keeps running;
-> `server.capabilities` reports it to plugins. See
-> [Android & WASM](#android--wasm-feasibility).
+> **Platform headline:** on Android only **WASM** plugins run
+> (there is no Python/PHP interpreter in the APK and exec is
+> restricted, and native `.so` loading from app storage is
+> restricted and unverified on device — guarded off unless
+> `VELORS_ALLOW_NATIVE_ANDROID=1`). On desktop every transport
+> runs. `server.capabilities` reports the platform to plugins.
+> See [WASM plugins](#wasm-plugins-sandboxed-single-file).
 
 | Language | Transport | Runs on | Crash isolation | Hot reload |
 |---|---|---|---|---|
 | Rust | native cdylib, C ABI v1 (`sdk/rust`) | Linux/Windows | ❌ trusted code | ❌ restart |
+| Rust → WASM | one `.wasm` file, sandboxed (`sdk/rust`, same source) | everywhere incl. Android | ✅ trap = strike | ✅ transactional |
 | Python | subprocess JSON-RPC (`sdk/python/velors.py`) | desktop (python3) | ✅ process | ✅ transactional |
 | Go | subprocess JSON-RPC (`sdk/go`) | desktop (binary or `go run`) | ✅ process | ✅ transactional |
 | PHP | subprocess JSON-RPC (`sdk/php/Velors.php`) | desktop (php 8+) | ✅ process | ✅ transactional |
-| WASM | — | — | — | ❌ not implemented yet |
 
 Subprocess and native plugins are **trusted code** (like Bukkit
 jars): they run with the server user's filesystem/network access.
 Only install plugins you trust. A native plugin shares the server
 address space — a segfault in it kills velors. Declaring
-[capabilities](#capabilities) gates the host API surface; it is
-not an OS sandbox.
+[capabilities](#capabilities) gates the host API surface; for
+trusted transports it is not an OS sandbox. **WASM plugins are
+the exception**: they have no filesystem/network access at all
+except through capability-gated host calls, their handlers are
+fuel-capped, and their memory is capped — see below.
 
 ## Quick start
 
@@ -136,7 +138,131 @@ export_plugin!(Hello);
 
 Build with `cargo build --release` (crate-type `cdylib`,
 `panic = "unwind"` — the SDK catches panics at the ABI boundary)
-and copy the `.so`/`.dll` into `plugins/<id>/`.
+and copy the one `.so`/`.dll` directly into `plugins/`
+(single-file form, below) or into `plugins/<id>/` with a
+manifest (folder form).
+
+## Plugin forms: one file, or a folder
+
+A plugin is **one file dropped directly into `plugins/`** (the
+store/download form), or the legacy folder form. Every ordinary
+form is supported; the one form that is **not** accepted is an
+archive — `.zip`/`.jar`/`.phar`/`.tar.*` in `plugins/` is refused
+with a log line. A plugin download is the single file itself,
+never a zip to unpack.
+
+| Form | File | Manifest lives |
+|---|---|---|
+| WASM (Rust/any) | `plugins/<id>.wasm` | embedded descriptor (`velors` custom section) |
+| Native (Rust/C) | `plugins/<id>.so` / `.dll` / `.dylib` | embedded descriptor symbol |
+| Script | `plugins/<id>.py` / `.php` / `.js` / `.mjs` / `.rb` / `.lua` / `.go` / `.sh` | `velors-plugin: {json}` header comment |
+| Executable (e.g. compiled Go) | `plugins/<id>` (executable bit) / `plugins/<id>.exe` | embedded `velors-plugin: {json}` string |
+| Folder (legacy) | `plugins/<id>/velors-plugin.toml` + entry | the TOML manifest |
+
+A native file for another platform (`.dll` on Linux) is skipped
+with a log line, so dropping all three builds in is fine. A file
+with no embedded descriptor still loads, with defaults derived
+from the file name (`libhello.so` → id `hello`) and legacy
+unrestricted capabilities; the log says so.
+
+### Plugin data folder
+
+On first load a single-file plugin gets its own data folder,
+created by the server:
+
+```
+plugins/
+  hello.wasm          # the whole plugin (one file; .so/.dll/.py too)
+  hello/              # created on first load, yours to edit
+    config.toml       # from the embedded default_config
+    config.toml.bak   # pre-merge backup, only after an update merge
+    data/             # kv.json + files.* + default files
+    lang/fa.txt       # a declared default file
+```
+
+Rules that keep user data safe across plugin updates:
+
+- `config.toml` is written once from the embedded default. On
+  update, only keys the user does not have yet are merged in
+  (recursively); every user value wins, and the pre-merge file is
+  kept as `config.toml.bak`. A config that does not parse is left
+  untouched.
+- Declared `default_files` are extracted only when missing; an
+  existing file is never overwritten.
+- `config.get`, `kv.*`, `files.*`, `data_dir` and `plugin.info`
+  all point at this folder; `files.*` paths cannot escape it
+  (no `..`, no symlink escape).
+- Deleting the single file disables the plugin and keeps the
+  data folder. `/plugins info <id>` shows the file, data folder
+  and config path. Script/binary **and WASM** single files
+  hot-reload transactionally like folder plugins; native reload
+  refreshes config/data and cycles disable/enable, new native
+  code still needs a restart.
+
+### Embedded descriptor (native / executable)
+
+The descriptor is one JSON object with exactly the folder
+manifest fields (`id`, `name`, `version`, `api`, `authors`,
+`description`, `load`, `dependencies`, `provides`, `commands`,
+`permissions`, `capabilities`) plus:
+
+- `default_config`: the default `config.toml` text;
+- `default_files`: map of relative path → text content, or
+  `{"content_base64": "..."}` for binary files (paths must stay
+  inside the data folder; `config.toml` itself is not allowed —
+  use `default_config`).
+
+`runtime.event_deadline_ms` may be set; kind/entry are forced to
+the file itself.
+
+Rust (SDK macro embeds it as the
+`velors_plugin_descriptor_json` symbol):
+
+```rust
+export_plugin!(Hello, descriptor = r#"{
+  "id": "hello", "name": "Hello", "version": "1.0.0",
+  "api": "0.1", "authors": ["you"],
+  "capabilities": ["chat.send", "config", "kv", "filesystem.data"],
+  "commands": [{"name": "hello", "description": "Say hello"}],
+  "default_config": "greeting = \"salam\"\n",
+  "default_files": {"data/motd.txt": "welcome!\n"}
+}"#);
+```
+
+Build the cdylib and copy the one `.so`/`.dll`/`.dylib` into
+`plugins/` — or build the **same source** for WASM
+(`scripts/build-wasm-plugin.sh <crate-dir>`, see
+[WASM plugins](#wasm-plugins-sandboxed-single-file)) and copy
+the one `.wasm` instead; the descriptor then rides in the
+module's `velors` custom section. From C, export
+`const char *velors_plugin_descriptor_json(void)` returning a
+static JSON string. From Go, call
+`velors.SetDescriptor("{...}")` before `velors.Run()` and drop
+the compiled binary into `plugins/`.
+
+### Embedded header (script)
+
+One comment line near the top of the file (first 64 lines):
+
+```python
+# velors-plugin: {"id":"hello","name":"Hello","version":"1.0.0","api":"0.1","capabilities":["chat.send","config","kv","filesystem.data"],"commands":[{"name":"hello","description":"Say hello"}],"default_config":"greeting = \"salam\"\n","default_files":{"data/motd.txt":"welcome!\n"}}
+from velors import Plugin, on, command
+# ... plugin code, Hello().run()
+```
+
+`// velors-plugin: {...}` works for PHP/JS/Go, `/* ... */` too.
+A broken header is a load error (never silent defaults). For
+single-file Python/PHP the server materialises the SDK
+(`velors.py` / `Velors.php`) into the data folder, so
+`from velors import Plugin` / `require 'Velors.php'` just works;
+the subprocess cwd is the data folder and
+`VELORS_PLUGIN_DIR` / `VELORS_DATA_DIR` / `VELORS_PLUGIN_FILE`
+are set in the environment. See
+`examples/plugins/hello-single.py`. (A `.go` source file runs via
+`go run` and can only use the standard library that way — the
+compiled binary above is the Go single-file form. JS/Ruby/Lua/
+shell single files speak the raw JSON-RPC protocol; no SDK is
+bundled for them yet.)
 
 ## Plugin folder & manifest
 
@@ -163,10 +289,11 @@ load = "postworld"           # startup|postworld (ordering hint)
 provides = ["economy"]       # optional: satisfy others' dependencies
 
 [runtime]
-kind = "subprocess"          # subprocess | native | wasm (not yet)
+kind = "subprocess"          # subprocess | native | wasm
 entry = "main.py"            # .py/.php/.go/binary, .so/.dll/.dylib, .wasm
 # command = ["python3", "main.py"]   # optional explicit argv
 # event_deadline_ms = 250    # per-handler deadline, hard cap 1000
+# wasm_memory_mb = 64        # WASM linear-memory cap (1..512)
 
 [capabilities]               # see below; absent = legacy unrestricted
 chat_send = true
@@ -252,8 +379,10 @@ Table form (`world_read = true`, `ui.forms = true`,
 `filesystem = "data"|"full"|"none"`) and list form
 (`capabilities = ["world.read", "ui.forms"]`) both work. Unknown
 capability names are a manifest error (a typo must not become a
-silent denial later). This gates the host API only — trusted
-subprocess/native code still has OS-level access.
+silent denial later). This gates the host API — trusted
+subprocess/native code still has OS-level access, while a WASM
+plugin has *only* this gated surface (no WASI, no filesystem,
+no network except host calls you declared).
 
 ## Lifecycle & transactional hot reload
 
@@ -272,7 +401,8 @@ Hooks: `on_load` / `on_enable` / `on_disable`
 `on_load` is a synchronous request: host calls inside it are
 serviced inline and `on_enable` cannot interleave before it returns.
 
-**Hot reload is transactional** (subprocess): `/plugins reload <id>`
+**Hot reload is transactional** (subprocess and WASM):
+`/plugins reload <id>`
 parses/validates the new manifest before touching the running
 plugin (a typo aborts, old version keeps running), then swaps. The
 running code was staged to a temp copy at load time, so if the new
@@ -780,6 +910,12 @@ stall; later listeners are skipped with a log line when the budget
 is exhausted.
 
 - Subprocess handlers are cut off at the deadline.
+- WASM handlers run on a fuel budget derived from the deadline:
+  an infinite loop traps (`exceeded deadline (fuel …)`) instead
+  of freezing the tick, and a panic traps the same way. Memory
+  growth past `runtime.wasm_memory_mb` (default 64 MiB) fails
+  inside the guest; a module whose initial memory already
+  exceeds the cap is refused at load.
 - Native handlers cannot be killed safely (trusted in-process
   code), so a watchdog thread logs
   `WATCHDOG: tick thread stuck in native plugin X (event …) for N ms`
@@ -1057,29 +1193,88 @@ Benchmark harness: `cargo test --release bench_dispatch --
 --ignored --nocapture`. No dispatch numbers are recorded yet —
 run it on an idle machine before quoting any figure.
 
-## Android & WASM feasibility
+## WASM plugins (sandboxed single file)
 
-Today: **desktop only** (see headline). A `wasm` runtime kind /
-`.wasm` entry is recognised in manifests and fails to load with an
-honest message instead of "unknown runtime".
+**Install is one line: download the `.wasm`, drop it into
+`plugins/`, restart** (or `/plugins reload`). No zip to unpack,
+no folder to create — on first load the server creates
+`plugins/<id>/` with `config.toml` (from the embedded
+`default_config`), `data/` and any declared `default_files`;
+your edits are never overwritten and new default config keys
+merge in on update, exactly like the other single-file forms.
+The folder form works too (`kind = "wasm"`, `entry =
+"main.wasm"` in `velors-plugin.toml`).
 
-WASM is the intended Android path because it is the only transport
-that can be both sandboxed and hot-reloadable there. Feasibility
-notes / spike criteria before committing:
+The runtime is [wasmi](https://github.com/wasmi-labs/wasmi), a
+pure-Rust interpreter: ~1.2 MB in the binary/APK (measured, stripped)
+(wasmtime's JIT would add tens of MB), Android-safe, and fast
+enough for event/command handlers. What you get:
 
-- Runtime choice: wasmtime (Component Model/WIT, epoch-interruption
-  deadlines, fuel + memory caps) vs a smaller interpreter
-  (wasmi / Rhai / Lua) for APK size. Measure: APK size delta,
-  cold-start, per-event dispatch cost on the phone (Xiaomi 12T Pro
-  class), Android support tier of the runtime.
-- The host API above is already JSON-shaped, so a WIT interface can
-  mirror it 1:1 (`world.get_block`, forms, scoreboard, …) with the
-  same capability manifest enforced by the host, plus fuel/memory
-  caps declared next to `event_deadline_ms`.
-- Deadline enforcement becomes real preemption (epoch/fuel), unlike
-  native code; a hung WASM handler can be trapped and struck.
-- Until that spike passes on device, do not promise Android
-  plugins in release notes.
+- **The full Plugin API** — every host call, event and command
+  in this document works from WASM through the same
+  capability-gated `handle_host_call` as the other transports
+  (forms, scoreboard, bossbar, scheduler, kv, files, services,
+  mob AI, `worlds.*`, …).
+- **Sandbox** — no WASI, no filesystem/network/clock except the
+  `velors.*` imports below; declare capabilities like any
+  plugin and undeclared sensitive calls are denied.
+- **Fuel deadline** — each handler runs on a fuel budget
+  derived from `runtime.event_deadline_ms`; a hung or looping
+  handler traps and is struck (3 strikes auto-disable) instead
+  of freezing the tick. Host calls per handler are capped too.
+- **Memory cap** — `runtime.wasm_memory_mb` (default 64,
+  1..512) bounds linear memory; a module declaring more
+  initial memory is refused at load. Modules over 32 MiB are
+  refused before parsing.
+- **Crash isolation + hot reload** — a panic/trap is a handler
+  error, never a server crash; `/plugins reload <id>` swaps in
+  a new `.wasm` transactionally (broken update rolls back).
+- **Android** — WASM is the transport that runs in the APK.
+
+### Build one (Rust SDK, same source as native)
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/build-wasm-plugin.sh examples/plugins/hello-wasm hello.wasm
+cp hello.wasm <server>/plugins/   # restart or /plugins reload
+```
+
+The crate is the native one unchanged — `velors-plugin-sdk`,
+`export_plugin!(Hello, descriptor = "{...}")`, `crate-type =
+["cdylib"]` — only the target differs (see
+`examples/plugins/hello-wasm`). The descriptor JSON is embedded
+in the module's `velors` custom section. Notes for guest code:
+
+- `std::time::Instant`/`SystemTime` panic on
+  wasm32-unknown-unknown; use `velors_plugin_sdk::now_ms()`.
+- No threads, no filesystem, no sockets — scheduler tasks,
+  kv/files host calls and `network` host calls are the way.
+- `panic = "abort"` (the wasm32 default): a panic traps the
+  handler and counts as a strike.
+
+### WASM ABI v1 (other languages)
+
+Imports (module `velors`): `host_call(call_ptr, call_len,
+args_ptr, args_len) -> i32` runs one host call (name + JSON
+args in guest memory) and returns the result JSON length;
+`host_result_read(dst_ptr, dst_len) -> i32` copies that result
+into guest memory; `now_ms() -> i64`; `abi_version() -> i32`
+(1). Any other import fails instantiation.
+
+Exports the guest must provide: `memory`,
+`velors_alloc(len) -> ptr`, `velors_free(ptr, len)`, and the
+handlers it uses (missing = no-op): `velors_on_load() -> i64`
+(registration JSON), `velors_on_enable()`,
+`velors_on_disable()`, `velors_handle_event(event, phase,
+data_json) -> i64`, `velors_handle_command(name, sender_json,
+args_json) -> i64`, `velors_handle_service(method,
+payload_json, caller) -> i64`, `velors_handle_task(task_id:
+i64, name)`. String arguments are `(ptr, len)` pairs; a
+handler result is a packed `(ptr << 32) | len` JSON string the
+host reads then frees with `velors_free` (0 = no result).
+Embed the descriptor JSON in a custom section named `velors`
+(or a `velors-plugin: {json}` marker string) for the
+single-file form.
 
 ## Server integration hooks (contributors)
 
@@ -1188,7 +1383,12 @@ every surface live (in priority order):
 
 ## Honest limits (API 0.1)
 
-- No WASM transport yet; Android has no working plugin transport.
+- WASM plugins run through an interpreter (wasmi): handler
+  dispatch is slower than native (measure before quoting a
+  figure; the fuel deadline still applies). Guest code has no
+  threads/filesystem/sockets and no `std::time` clock
+  (`now_ms()` host import instead). Android WASM support is
+  compiled in but not yet phone-verified.
 - No Bukkit/PocketMine plugin compatibility.
 - No custom blocks/items/entities (Bedrock clients need packs).
 - Packet-level events (`server.data_packet_receive/send`,
