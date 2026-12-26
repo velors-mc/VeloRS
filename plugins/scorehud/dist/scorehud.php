@@ -34,7 +34,7 @@ declare(strict_types=1);
  * Full API: docs/PLUGINS.md. Requires PHP 8.0+ (attributes).
  */
 
-namespace Velors;
+namespace Velors {
 
 #[\Attribute(\Attribute::TARGET_METHOD)]
 final class On {
@@ -450,6 +450,8 @@ abstract class PluginBase {
                 return new \stdClass();
         }
     }
+}
+
 }
 
 namespace {
