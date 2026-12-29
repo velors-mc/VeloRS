@@ -72712,6 +72712,41 @@ impl Game {
                     self.sync_inventory(addr);
                 }
             }
+            Effect::SetBlockItemSlot {
+                pos,
+                slot,
+                stack,
+            } => {
+                let cpos = containers::BlockPos::new(0, pos.0, pos.1, pos.2);
+                let kind = self.containers.get(&cpos)
+                    .map(|e| e.kind)
+                    .or_else(|| {
+                        let name = self.world.block_name(
+                            pos.0, pos.1, pos.2, 0);
+                        ContainerKind::from_block(&name)
+                    });
+                let Some(kind) = kind else {
+                    log_line(format!(
+                        "warning: SetBlockItemSlot at {:?} has no container block",
+                        pos));
+                    return;
+                };
+                let value = stack
+                    .as_ref()
+                    .filter(|s| s.count > 0 && s.name != "minecraft:air")
+                    .map(|s| Self::item_to_cstack_with_side(s, None));
+                if self.containers.container_set(
+                    kind, cpos, slot, value, "", "")
+                {
+                    self.container_side
+                        .retain(|(_, p, s), _| !(*p == cpos && *s == slot));
+                    self.sync_container_viewers(cpos);
+                } else {
+                    log_line(format!(
+                        "warning: SetBlockItemSlot refused for {:?} slot {} ({:?})",
+                        pos, slot, kind));
+                }
+            }
             Effect::ModifyItem {
                 target,
                 slot,

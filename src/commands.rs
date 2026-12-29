@@ -487,7 +487,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("execute", "partial: all 11 Bedrock subcommands (align/anchored/as/at/facing/if/unless/in/positioned/rotated/run) with per-context forking, plus Java if biome/dimension; Java-only store/summon/on and if data/predicate/items/loaded are honest errors"),
     ("dimension", "full: travel to overworld/nether/the_end (portal rules for coordinates); added for dimension testing"),
     ("function", "unsupported: no datapack functions exist to run"),
-    ("item", "partial: replace/modify entity slots (count only; custom_name modify is not applied server-side and is disclosed, never counted as changed); block containers are not implemented"),
+    ("item", "partial: replace entity and block container slots (container.0..); modify entity slots (count only; custom_name modify is not applied server-side and is disclosed, never counted as changed)"),
     ("jfr", "partial: tick-time report on stop/report; start is an honest error (no profiling session state), no Java Flight Recorder"),
     ("loot", "partial: delegates to structures REAL_LOOT_TABLES/roll_real_loot_table (49 definitions = 38 identity tables incl. spawn_bonus_chest + 11 generic dagger stopgaps, not 49 real tables; unknown tables are honest errors, no generic fallback, e.g. gameplay/fishing is not defined there); not datapack tables; enchant/map/damage roll intent is not materialised in the command ItemStack"),
     ("perf", "partial: tick-time report on stop/report; start is an honest error (no profiling session state), no Java perf profiler"),
@@ -524,7 +524,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("worldborder", "partial: size/center/damage/warning enforced by damage ticks; no border wall rendering"),
     ("transfer", "partial: real Transfer packet to another server"),
     ("titleraw", "partial: rawtext JSON flattened to plain text like /title; selector/score rawtext parts are not evaluated"),
-    ("replaceitem", "partial: entity slots only; block containers are not implemented; components JSON is validated but not encoded into item NBT yet (warning shown)"),
+    ("replaceitem", "partial: entity and block container (slot.container) slots; components JSON is validated and encoded into item NBT"),
     ("tickingarea", "partial: add/circle/remove/remove_all/list run on the force-load chunk set with named areas stored server-side; preload set is stored-not-applied, success=false (no preload consumer reads the flag yet; query stays success=true); chunks are not ticked like vanilla and the set is not per-dimension or persisted yet"),
     ("structure", "partial: save/load/delete/list of block names + entities in server memory (not .mcstructure files, not persisted, block states not stored); rotation/mirror/integrity applied, load animation is instant"),
     ("allowlist", "partial: same store as /whitelist; join enforcement is server-side"),
@@ -1408,6 +1408,11 @@ pub enum Effect {
         name: String,
         position: Vec3,
         count: i32,
+    },
+    SetBlockItemSlot {
+        pos: (i32, i32, i32),
+        slot: usize,
+        stack: Option<ItemStack>,
     },
     Kick { target: u64, reason: String },
     Ban { name: String, reason: String },
@@ -4929,9 +4934,88 @@ impl Exec {
             );
         }
         match c.args[0].to_lowercase().as_str() {
-            "block" => err(
-                "Block containers (chests etc.) are not implemented on this server",
-            ),
+            "block" => {
+                if c.args.len() < 7 {
+                    return err(
+                        "Usage: /replaceitem block <x> <y> <z> <slotType> <slotId> <item> [amount] [data] [components]",
+                    );
+                }
+                let Some(pos) = self.pos_args_anchor(
+                    c.sender, c.anchor_eyes, c.args, 1, true,
+                ) else {
+                    return err("Invalid block position");
+                };
+                let block_pos = (pos.0 as i32, pos.1 as i32, pos.2 as i32);
+                let slot_type = c.args[4].to_lowercase();
+                if slot_type != "slot.container" {
+                    return err(format!(
+                        "Unsupported block slot type: {} (use slot.container)",
+                        slot_type
+                    ));
+                }
+                let slot_id: i64 = match velors_core::text::parse_java_long(&c.args[5]) {
+                    Some(v) if (0..54).contains(&v) => v,
+                    _ => return err("Block slot id must be between 0 and 53"),
+                };
+                let amount: i32 = match c.args.get(7) {
+                    Some(a) => match velors_command::args::bedrock_int(a, i32::MIN, i32::MAX) {
+                        Some(v) if v >= 0 => v,
+                        _ => return err("Amount must be a non-negative number"),
+                    },
+                    None => 1,
+                };
+                if c.args.len() > 10 {
+                    return err("Usage: /replaceitem block <x> <y> <z> <slotType> <slotId> <item> [amount] [data] [components]");
+                }
+                let data: u32 = match c.args.get(8) {
+                    Some(a) => match velors_command::args::bedrock_u32(a) {
+                        Some(v) => v,
+                        None => return err("Data must be a number"),
+                    },
+                    None => 0,
+                };
+                let components_nbt =
+                    match velors_command::item::bedrock_item_components_nbt(
+                        c.args.get(9).map(String::as_str),
+                    ) {
+                        Ok(nbt) => nbt,
+                        Err(e) => return err(e),
+                    };
+                let item_arg = &c.args[6];
+                let stack = if amount <= 0
+                    || item_arg.eq_ignore_ascii_case("air")
+                    || item_arg.eq_ignore_ascii_case("minecraft:air")
+                {
+                    None
+                } else {
+                    match inventory::resolve_item_name(item_arg) {
+                        Some(n) => {
+                            let mut s = ItemStack::new(&n, amount, data);
+                            s.nbt = components_nbt;
+                            Some(s)
+                        }
+                        None => return err(format!("Unknown item: {}", item_arg)),
+                    }
+                };
+                let msg = match &stack {
+                    Some(s) => format!(
+                        "Replaced block slot {} at {}, {}, {} with {} x{}",
+                        slot_id, block_pos.0, block_pos.1, block_pos.2, s.name, s.count
+                    ),
+                    None => format!(
+                        "Cleared block slot {} at {}, {}, {}",
+                        slot_id, block_pos.0, block_pos.1, block_pos.2
+                    ),
+                };
+                ok_fx(
+                    msg,
+                    vec![Effect::SetBlockItemSlot {
+                        pos: block_pos,
+                        slot: slot_id as usize,
+                        stack,
+                    }],
+                )
+            }
             "entity" => {
                 if c.args.len() < 6 {
                     return err(
@@ -6920,7 +7004,65 @@ impl Exec {
         // velors_command::tree_misc::command_id at dispatch.
         let action = c.args[0].to_lowercase();
         if c.args[1].to_lowercase() == "block" {
-            return err("Block containers (chests etc.) are not implemented on this server");
+            if action != "replace" {
+                return err("Only /item replace block is supported for block containers");
+            }
+            if c.args.len() < 7 {
+                return err(
+                    "Usage: /item replace block <x> <y> <z> <slot> with <item> [count]",
+                );
+            }
+            let Some(pos) = self.pos_args_anchor(
+                c.sender, c.anchor_eyes, c.args, 2, true,
+            ) else {
+                return err("Invalid block position");
+            };
+            let block_pos = (pos.0 as i32, pos.1 as i32, pos.2 as i32);
+            let slot_name = c.args[5].to_lowercase();
+            let slot_id: usize = match slot_name
+                .strip_prefix("container.")
+                .and_then(|s| velors_core::text::parse_java_long(s))
+            {
+                Some(v) if (0..54).contains(&v) => v as usize,
+                _ => return err(format!(
+                    "Invalid block container slot: {} (use container.0..container.53)",
+                    c.args[5]
+                )),
+            };
+            let mut tail: &[String] = &c.args[6..];
+            if tail.first().map(|s| s.to_lowercase()) == Some("with".into()) {
+                tail = &tail[1..];
+            }
+            if tail.is_empty() {
+                return err("Usage: /item replace block <x> <y> <z> <slot> with <item> [count]");
+            }
+            let item_name = match inventory::resolve_item_name(&tail[0]) {
+                Some(n) => n,
+                None => return err(format!("Unknown item: {}", tail[0])),
+            };
+            let count: i32 = match tail.get(1) {
+                Some(a) => match velors_command::args::bedrock_int(a, i32::MIN, i32::MAX) {
+                    Some(v) if v >= 1 => v,
+                    _ => return err("Count must be a positive number"),
+                },
+                None => 1,
+            };
+            let stack = if item_name == "minecraft:air" {
+                None
+            } else {
+                Some(ItemStack::new(&item_name, count, 0))
+            };
+            return ok_fx(
+                format!(
+                    "Replaced block slot {} at {}, {}, {} with {} x{}",
+                    slot_name, block_pos.0, block_pos.1, block_pos.2, item_name, count
+                ),
+                vec![Effect::SetBlockItemSlot {
+                    pos: block_pos,
+                    slot: slot_id,
+                    stack,
+                }],
+            );
         }
         let mut rest: &[String] = &c.args[1..];
         if rest.first().map(|s| s.to_lowercase()) == Some("entity".into()) {
