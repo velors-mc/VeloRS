@@ -33,6 +33,7 @@ const PK_RESPAWN: u64 = 0x2D;
 const PK_GAME_RULES_CHANGED: u64 = 0x48;
 const PK_COMMAND_REQUEST: u64 = 0x4D;
 const PK_COMMAND_OUTPUT: u64 = 0x4F;
+const PK_DEATH_INFO: u64 = 0xBD;
 const HEAVY_JOIN: [u64; 3] = [
     PK_AVAILABLE_COMMANDS,
     PK_CREATIVE_CONTENT,
@@ -649,6 +650,7 @@ fn simulated_client_joins_and_receives_chunks() {
     check_item_use(&mut c);
     check_command_feedback(&mut c);
     check_spawn_radius(&mut c, world_spawn_block);
+    check_death_messages(&mut c);
     handle.shutdown();
 }
 
@@ -1229,5 +1231,180 @@ fn check_spawn_radius(
             && (fixed.2 - sz as f32).abs() < 1e-3,
         "spawnpoint respawn must stay exact at \
          ({sx}, {sy}, {sz}), got {fixed:?}"
+    );
+}
+
+/// Death-cause wire check (protocol 766): every lethal cause
+/// must reach the victim as a DeathInfo translation key +
+/// parameters (death screen) and everyone as a type-2
+/// translation Text with the same key/parameters (chat), never
+/// a plain "name died (cause)" string.
+fn death_case(c: &mut Client, command: &str, key: &str,
+              params: &[&str]) {
+    use pocketrust::packets::{player_action_packet, respawn_raw};
+    c.packets.clear();
+    c.send_batch(&[chat_command(command)]);
+    c.wait_until("death Respawn state 0", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((0, _)))
+        })
+    });
+    drain_for(c, Duration::from_millis(300));
+    let expected: Vec<String> =
+        params.iter().map(|p| p.to_string()).collect();
+    // Death screen: DeathInfo(key, params).
+    let death_info: Vec<(String, Vec<String>)> = c.packets.iter()
+        .filter(|(id, _, _)| *id == PK_DEATH_INFO)
+        .filter_map(|(_, pkt, _)| {
+            let mut pos = 0usize;
+            if read_varuint(pkt, &mut pos)? != PK_DEATH_INFO {
+                return None;
+            }
+            let cause = read_string(pkt, &mut pos)?;
+            let count = read_varuint(pkt, &mut pos)? as usize;
+            let mut messages = Vec::new();
+            for _ in 0..count {
+                messages.push(read_string(pkt, &mut pos)?);
+            }
+            Some((cause, messages))
+        })
+        .collect();
+    assert_eq!(
+        death_info,
+        vec![(key.to_string(), expected.clone())],
+        "{command}: DeathInfo must carry the vanilla key/params; \
+         texts: {:?}",
+        decoded_texts(c)
+    );
+    // Chat: one translation Text (type 2) with same key/params.
+    let translations: Vec<(String, Vec<String>)> = c.packets.iter()
+        .filter(|(id, _, _)| *id == PK_TEXT)
+        .filter_map(|(_, pkt, _)| {
+            let mut pos = 0usize;
+            if read_varuint(pkt, &mut pos)? != PK_TEXT {
+                return None;
+            }
+            let text = pocketrust::packets::parse_text(&pkt[pos..])
+                .ok()?;
+            (text.text_type == 2)
+                .then_some((text.message, text.parameters))
+        })
+        .collect();
+    assert_eq!(
+        translations,
+        vec![(key.to_string(), expected)],
+        "{command}: chat death message must be the vanilla \
+         translation; texts: {:?}",
+        decoded_texts(c)
+    );
+    // Complete the respawn handshake for the next case.
+    c.packets.clear();
+    c.send_batch(&[player_action_packet(0, 7, (0, 0, 0), 0)]);
+    c.wait_until("Respawn state 1 target", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((1, _)))
+        })
+    });
+    let state1 = c.packets.iter()
+        .find_map(|(_, pkt, _)| match respawn_state_pos(pkt) {
+            Some((1, pos)) => Some(pos),
+            _ => None,
+        })
+        .expect("state 1 position");
+    c.packets.clear();
+    c.send_batch(&[respawn_raw(state1, 2, 0)]);
+    c.wait_until("respawn teleport MovePlayer", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            move_player_feet(pkt).is_some()
+        })
+    });
+    drain_for(c, Duration::from_millis(200));
+}
+
+fn check_death_messages(c: &mut Client) {
+    c.packets.clear();
+    c.send_batch(&[chat_command("/gamemode survival TestPlayer")]);
+    drain_for(c, Duration::from_millis(500));
+    // (command, vanilla translation key, parameters)
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("/damage TestPlayer 100 fall",
+         "death.fell.accident.generic", &["TestPlayer"]),
+        ("/damage TestPlayer 100 drowning",
+         "death.attack.drown", &["TestPlayer"]),
+        ("/damage TestPlayer 100 fire",
+         "death.attack.inFire", &["TestPlayer"]),
+        ("/damage TestPlayer 100 fire_tick",
+         "death.attack.onFire", &["TestPlayer"]),
+        ("/damage TestPlayer 100 lava",
+         "death.attack.lava", &["TestPlayer"]),
+        ("/damage TestPlayer 100 suffocation",
+         "death.attack.inWall", &["TestPlayer"]),
+        ("/damage TestPlayer 100 void",
+         "death.attack.outOfWorld", &["TestPlayer"]),
+        ("/damage TestPlayer 100 block_explosion",
+         "death.attack.explosion", &["TestPlayer"]),
+        ("/damage TestPlayer 100 projectile",
+         "death.attack.mob", &["TestPlayer", "Arrow"]),
+        ("/damage TestPlayer 100 contact",
+         "death.attack.cactus", &["TestPlayer"]),
+        ("/damage TestPlayer 100 starve",
+         "death.attack.starve", &["TestPlayer"]),
+        ("/damage TestPlayer 100 wither",
+         "death.attack.wither", &["TestPlayer"]),
+        ("/damage TestPlayer 100 magic",
+         "death.attack.magic", &["TestPlayer"]),
+        ("/damage TestPlayer 100 freezing",
+         "death.attack.freeze", &["TestPlayer"]),
+        ("/damage TestPlayer 100 magma",
+         "death.attack.magma", &["TestPlayer"]),
+        ("/damage TestPlayer 100 fireworks",
+         "death.attack.fireworks", &["TestPlayer"]),
+        ("/damage TestPlayer 100 lightning",
+         "death.attack.lightningBolt", &["TestPlayer"]),
+        ("/damage TestPlayer 100 anvil",
+         "death.attack.anvil", &["TestPlayer"]),
+        ("/damage TestPlayer 100 falling_block",
+         "death.attack.fallingBlock", &["TestPlayer"]),
+        ("/damage TestPlayer 100 fly_into_wall",
+         "death.attack.flyIntoWall", &["TestPlayer"]),
+        ("/damage TestPlayer 100 sonic_boom",
+         "death.attack.sonicBoom", &["TestPlayer"]),
+        ("/damage TestPlayer 100 stalactite",
+         "death.attack.stalactite", &["TestPlayer"]),
+        ("/damage TestPlayer 100 stalagmite",
+         "death.attack.stalagmite", &["TestPlayer"]),
+        ("/damage TestPlayer 100 none",
+         "death.attack.generic", &["TestPlayer"]),
+        ("/kill TestPlayer",
+         "death.attack.generic", &["TestPlayer"]),
+    ];
+    for (command, key, params) in cases {
+        death_case(c, command, key, params);
+    }
+    // showdeathmessages off: chat stays silent, the death
+    // screen still gets its DeathInfo.
+    c.packets.clear();
+    c.send_batch(&[chat_command(
+        "/gamerule showdeathmessages false")]);
+    drain_for(c, Duration::from_millis(500));
+    c.packets.clear();
+    c.send_batch(&[chat_command("/damage TestPlayer 100 lava")]);
+    c.wait_until("death Respawn state 0 (rule off)", |c| {
+        c.packets.iter().any(|(_, pkt, _)| {
+            matches!(respawn_state_pos(pkt), Some((0, _)))
+        })
+    });
+    drain_for(c, Duration::from_millis(300));
+    assert!(
+        c.has_packet(PK_DEATH_INFO),
+        "death screen DeathInfo must arrive with the rule off"
+    );
+    assert!(
+        !decoded_texts(c).iter().any(|m| {
+            m.contains("death.attack") || m.contains("died")
+        }),
+        "chat death message leaked with showdeathmessages=false: \
+         {:?}",
+        decoded_texts(c)
     );
 }

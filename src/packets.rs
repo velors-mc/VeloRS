@@ -2359,6 +2359,29 @@ pub fn text_packet(message: &str, source: Option<&str>) -> Vec<u8> {
     w.finish()
 }
 
+/// Translation Text packet (type 2): the client renders
+/// `key` from its own language file with `parameters`
+/// substituted, exactly like vanilla death messages. The
+/// layout mirrors `parse_text`: type, needs-translation,
+/// message key, parameter slice, then the three tail
+/// strings (xuid / platform / filtered).
+pub fn translation_text_packet(
+    key: &str, parameters: &[String],
+) -> Vec<u8> {
+    let mut w = pkt(PK_TEXT);
+    w.u8(2);
+    w.bool(true);
+    w.string(key);
+    w.varuint(wire_u32(parameters.len() as u64));
+    for parameter in parameters {
+        w.string(parameter);
+    }
+    w.string("");
+    w.string("");
+    w.string("");
+    w.finish()
+}
+
 pub fn set_time_packet(time_of_day: i64) -> Vec<u8> {
     let mut w = pkt(PK_SET_TIME);
     w.varint(wire_i32(time_of_day)); // Varint32

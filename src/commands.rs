@@ -556,7 +556,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("forceload", "partial: add/remove/query run on the force-load chunk set; chunks are generated and cached, not ticked like vanilla"),
     ("xp", "partial: Bedrock /xp <amount> [player] and /xp <amount>L [player] both run live and are both advertised AvailableCommands overloads (int/target types from the vendored gophertunnel p766 reference; the level amount is Suffixed(\"L\") through the packets suffix table, and cmd_xp parses the <amount>L token), player defaults to the executor, negative points are an honest error, negative levels subtract, bar progress scales proportionally with level changes, and totals are capped at the level-24791 attribute maximum; still partial because the non-vanilla Java add|set|query extension stays advertised as a third overload the Bedrock client can see"),
     ("effect", "partial: Bedrock /effect <player> <effect> [seconds] [amplifier] [hideParticles] and /effect <player> clear [effect] run live for player targets and are now the advertised AvailableCommands overloads (all 36 effect names, incl. trial_omen..infested), with the Java give|clear form as a validated extension; mob targets are not applied server-side (the ApplyEffect/ClearEffects server arms resolve players only), seconds above 1000000 are treated as 1000000 like Bedrock, and the infinite-duration form is not advertised"),
-    ("damage", "partial: Bedrock /damage <target> <amount:int> [cause:DamageCause] and /damage <target> <amount:int> <cause> entity <damager> run live and are now the advertised AvailableCommands overloads (int amount, DamageCause enum validated, default cause none); still partial because a named damager is validated (exactly one entity) but not attributed yet (Effect::Damage has no damager channel, disclosed in the reply)"),
+    ("damage", "partial: Bedrock /damage <target> <amount:int> [cause:DamageCause] and /damage <target> <amount:int> <cause> entity <damager> run live and are now the advertised AvailableCommands overloads (int amount, DamageCause enum validated, default cause none, named damager attributed in the death message)"),
     ("title", "partial: Bedrock /title <player> clear|reset, /title <player> title|subtitle|actionbar <titleText>, and /title <player> times <fadeIn> <stay> <fadeOut> (int ticks) run live and are now the advertised AvailableCommands overloads (no optional text after clear/reset/times); still partial because Bedrock plain title text that looks like JSON is flattened like /titleraw instead of shown literally, and negative times are an honest error instead of being treated as 0"),
 ];
 /// Legacy Bedrock gamerule fallback table: `packets::default_gamerules`
@@ -1326,7 +1326,8 @@ pub enum Effect {
         removed: i32,
     },
     Kill { target: u64 },
-    Damage { target: u64, amount: f32, cause: String },
+    Damage { target: u64, amount: f32, cause: String,
+             damager: Option<u64> },
     SetHealth { target: u64, health: f32 },
     ApplyEffect {
         target: u64,
@@ -6317,20 +6318,16 @@ impl Exec {
             Some(a) => a.to_lowercase(),
             None => "none".to_string(),
         };
-        // entity <damager>: validated to exactly one entity,
-        // but Effect::Damage carries no damager channel, so
-        // attribution is disclosed as not applied yet in the
-        // reply, never silently dropped (see COMMAND_STATUS).
-        let mut note = String::new();
+        // entity <damager>: validated to exactly one entity
+        // and attributed through Effect::Damage, so a lethal
+        // hit names the damager in the death message.
+        let mut damager = None;
         if c.args.len() == 5 {
             let damagers = self.entities(c.sender, &c.args[4]);
             if damagers.len() != 1 {
                 return err("Damager must match exactly one entity");
             }
-            note = format!(
-                "; damager {} validated but not attributed yet",
-                damagers[0].name
-            );
+            damager = Some(damagers[0].id);
         }
         let effects = entities
             .iter()
@@ -6338,15 +6335,15 @@ impl Exec {
                 target: t.id,
                 amount: amount as f32,
                 cause: cause.clone(),
+                damager,
             })
             .collect();
         ok_fx(
             format!(
-                "Applied {} damage to {} {}{}",
+                "Applied {} damage to {} {}",
                 amount,
                 entities.len(),
-                entity_word(entities.len()),
-                note
+                entity_word(entities.len())
             ),
             effects,
         )
@@ -19332,15 +19329,12 @@ mod tests {
             other => panic!("expected Damage, got {:?}", other),
         }
         let r = mock.run("/damage Alice 3 entity_attack entity Bob");
-        assert!(
-            r.success && r.messages[0].1.contains("not attributed yet"),
-            "{:?}",
-            r.messages
-        );
+        assert!(r.success, "{:?}", r.messages);
         match &r.effects[0] {
-            Effect::Damage { amount, cause, .. } => {
+            Effect::Damage { amount, cause, damager, .. } => {
                 assert_eq!(*amount, 3.0);
                 assert_eq!(cause, "entity_attack");
+                assert!(damager.is_some(), "damager attributed");
             }
             other => panic!("expected Damage, got {:?}", other),
         }

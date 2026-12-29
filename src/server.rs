@@ -5468,6 +5468,605 @@ struct Shared {
     _instance_lock: Option<persistence::InstanceLock>,
 }
 
+/// Who dealt a lethal (or recent) hit, resolved to the
+/// display name the vanilla death message carries.
+#[derive(Clone, Debug)]
+struct DeathAttacker {
+    name: String,
+    is_player: bool,
+    /// Custom name of the item in the attacker's main hand,
+    /// when it has one (the `.item` death-message variant).
+    item: Option<String>,
+}
+
+/// A vanilla death message: the Bedrock translation key the
+/// client renders from its own language file (chat Text
+/// type 2 + the death-screen DeathInfo packet), its
+/// parameters, and the plain English rendering for the
+/// plugin API / logs. `custom` is a plugin-supplied plain
+/// message that replaces the vanilla one verbatim.
+#[derive(Clone, Debug)]
+struct DeathMessage {
+    key: &'static str,
+    params: Vec<String>,
+    plain: String,
+    custom: bool,
+}
+
+impl DeathMessage {
+    fn vanilla(key: &'static str, params: Vec<String>) -> Self {
+        let plain = render_death_plain(key, &params);
+        Self { key, params, plain, custom: false }
+    }
+
+    fn custom(text: String) -> Self {
+        Self {
+            key: "death.attack.generic",
+            params: Vec::new(),
+            plain: text,
+            custom: true,
+        }
+    }
+}
+
+/// English template for a death translation key, matching
+/// the vanilla language file. Used only for the plain
+/// rendering (plugin API); clients render the key itself.
+fn death_template(key: &str) -> &'static str {
+    match key {
+        "death.attack.anvil" =>
+            "%1$s was squashed by a falling anvil",
+        "death.attack.arrow" => "%1$s was shot by %2$s",
+        "death.attack.arrow.item" =>
+            "%1$s was shot by %2$s using %3$s",
+        "death.attack.bullet" => "%1$s was sniped by %2$s",
+        "death.attack.cactus" => "%1$s was pricked to death",
+        "death.attack.cactus.player" =>
+            "%1$s walked into a cactus whilst trying to \
+             escape %2$s",
+        "death.attack.dehydration" =>
+            "%1$s died from dehydration",
+        "death.attack.drown" => "%1$s drowned",
+        "death.attack.drown.player" =>
+            "%1$s drowned whilst trying to escape %2$s",
+        "death.attack.explosion" => "%1$s blew up",
+        "death.attack.explosion.by.bed" =>
+            "%1$s was killed by [Intentional Game Design]",
+        "death.attack.explosion.player" =>
+            "%1$s was blown up by %2$s",
+        "death.attack.fall" => "%1$s hit the ground too hard",
+        "death.attack.fallingBlock" =>
+            "%1$s was squashed by a falling block",
+        "death.attack.fireball" =>
+            "%1$s was fireballed by %2$s",
+        "death.attack.fireball.item" =>
+            "%1$s was fireballed by %2$s using %3$s",
+        "death.attack.fireworks" =>
+            "%1$s went off with a bang",
+        "death.attack.flyIntoWall" =>
+            "%1$s experienced kinetic energy",
+        "death.attack.freeze" => "%1$s froze to death",
+        "death.attack.indirectMagic" =>
+            "%1$s was killed by %2$s using magic",
+        "death.attack.indirectMagic.item" =>
+            "%1$s was killed by %2$s using %3$s",
+        "death.attack.inFire" => "%1$s went up in flames",
+        "death.attack.inFire.player" =>
+            "%1$s walked into fire whilst fighting %2$s",
+        "death.attack.inWall" =>
+            "%1$s suffocated in a wall",
+        "death.attack.lava" => "%1$s tried to swim in lava",
+        "death.attack.lava.player" =>
+            "%1$s tried to swim in lava to escape %2$s",
+        "death.attack.lightningBolt" =>
+            "%1$s was struck by lightning",
+        "death.attack.maceSmash.player" =>
+            "%1$s was smashed by %2$s",
+        "death.attack.maceSmash.player.item" =>
+            "%1$s was smashed by %2$s with %3$s",
+        "death.attack.magic" => "%1$s was killed by magic",
+        "death.attack.magma" =>
+            "%1$s discovered the floor was lava",
+        "death.attack.magma.player" =>
+            "%1$s walked on danger zone due to %2$s",
+        "death.attack.mob" => "%1$s was slain by %2$s",
+        "death.attack.mob.item" =>
+            "%1$s was slain by %2$s using %3$s",
+        "death.attack.onFire" => "%1$s burned to death",
+        "death.attack.onFire.player" =>
+            "%1$s was burnt to a crisp whilst fighting %2$s",
+        "death.attack.outOfWorld" =>
+            "%1$s fell out of the world",
+        "death.attack.player" => "%1$s was slain by %2$s",
+        "death.attack.player.item" =>
+            "%1$s was slain by %2$s using %3$s",
+        "death.attack.sonicBoom" =>
+            "%1$s was obliterated by a sonically-charged \
+             shriek",
+        "death.attack.sonicBoom.player" =>
+            "%1$s was obliterated by a sonically-charged \
+             shriek whilst trying to escape %2$s",
+        "death.attack.spit" => "%1$s was spitballed by %2$s",
+        "death.attack.stalactite" =>
+            "%1$s was skewered by a falling stalactite",
+        "death.attack.stalagmite" =>
+            "%1$s was impaled on a stalagmite",
+        "death.attack.starve" => "%1$s starved to death",
+        "death.attack.sweetBerry" =>
+            "%1$s was poked to death by a sweet berry bush",
+        "death.attack.thorns" =>
+            "%1$s was killed trying to hurt %2$s",
+        "death.attack.thrown" => "%1$s was pummeled by %2$s",
+        "death.attack.thrown.item" =>
+            "%1$s was pummeled by %2$s using %3$s",
+        "death.attack.trident" =>
+            "%1$s was impaled to death by %2$s",
+        "death.attack.wither" => "%1$s withered away",
+        "death.fell.accident.generic" =>
+            "%1$s fell from a high place",
+        "death.fell.assist" =>
+            "%1$s was doomed to fall by %2$s",
+        "death.fell.assist.item" =>
+            "%1$s was doomed to fall by %2$s using %3$s",
+        "death.fell.killer" => "%1$s was doomed to fall",
+        _ => "%1$s died",
+    }
+}
+
+fn render_death_plain(key: &str, params: &[String]) -> String {
+    let mut out = death_template(key).to_string();
+    for (i, param) in params.iter().enumerate() {
+        out = out.replace(&format!("%{}$s", i + 1), param);
+    }
+    out
+}
+
+/// Build the vanilla death message for a lethal hit.
+/// `cause` is the internal damage cause, `amount` the
+/// pre-armor lethal amount (fall height class), `attacker`
+/// who dealt this hit, and `recent` the last entity that
+/// hurt the victim shortly before an environmental death
+/// (the `.player` / `death.fell.assist` variants). Cause
+/// names mirror the Bedrock damage taxonomy; unknown
+/// causes are mob short names (direct entity attacks).
+fn vanilla_death_message(
+    victim: &str,
+    cause: &str,
+    amount: f64,
+    attacker: Option<&DeathAttacker>,
+    recent: Option<&DeathAttacker>,
+) -> DeathMessage {
+    let v = || victim.to_string();
+    let with_attacker = |key: &'static str,
+                         item_key: &'static str,
+                         a: &DeathAttacker|
+     -> DeathMessage {
+        match &a.item {
+            Some(item) => DeathMessage::vanilla(
+                item_key,
+                vec![v(), a.name.clone(), item.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                key,
+                vec![v(), a.name.clone()],
+            ),
+        }
+    };
+    // Environmental death with a `.player` variant when a
+    // recent attacker drove the victim into it.
+    let environmental = |key: &'static str,
+                         player_key: Option<&'static str>|
+     -> DeathMessage {
+        match (player_key, recent) {
+            (Some(player_key), Some(a)) => DeathMessage::vanilla(
+                player_key,
+                vec![v(), a.name.clone()],
+            ),
+            _ => DeathMessage::vanilla(key, vec![v()]),
+        }
+    };
+    let cause = cause.strip_prefix("minecraft:").unwrap_or(cause);
+    match cause {
+        "fall" | "ender_pearl" => match recent {
+            Some(a) => with_attacker(
+                "death.fell.assist",
+                "death.fell.assist.item",
+                a,
+            ),
+            // A fall dealing more than 2 damage is a fall
+            // from a high place; a shorter lethal fall (or
+            // ender-pearl landing) hit the ground too hard.
+            None if amount > 2.0 && cause == "fall" => {
+                DeathMessage::vanilla(
+                    "death.fell.accident.generic",
+                    vec![v()],
+                )
+            }
+            None => DeathMessage::vanilla(
+                "death.attack.fall",
+                vec![v()],
+            ),
+        },
+        "drown" | "drowning" => environmental(
+            "death.attack.drown",
+            Some("death.attack.drown.player"),
+        ),
+        "fire" | "in_fire" | "campfire" | "soul_campfire" => {
+            environmental(
+                "death.attack.inFire",
+                Some("death.attack.inFire.player"),
+            )
+        }
+        "on_fire" | "fire_tick" | "temperature" => {
+            environmental(
+                "death.attack.onFire",
+                Some("death.attack.onFire.player"),
+            )
+        }
+        "lava" => environmental(
+            "death.attack.lava",
+            Some("death.attack.lava.player"),
+        ),
+        "magma" | "hot_floor" => environmental(
+            "death.attack.magma",
+            Some("death.attack.magma.player"),
+        ),
+        "suffocation" | "in_wall" => environmental(
+            "death.attack.inWall",
+            None,
+        ),
+        "void" | "out_of_world" => environmental(
+            "death.attack.outOfWorld",
+            None,
+        ),
+        "starve" | "starvation" => environmental(
+            "death.attack.starve",
+            None,
+        ),
+        // The Wither effect withers away; a wither skull's
+        // direct hit (attacker present) is a slaying.
+        "wither" | "wither_rose" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None => environmental("death.attack.wither", None),
+        },
+        "freeze" | "freezing" => {
+            environmental("death.attack.freeze", None)
+        }
+        "cactus" | "contact" => environmental(
+            "death.attack.cactus",
+            Some("death.attack.cactus.player"),
+        ),
+        "sweet_berry_bush" => environmental(
+            "death.attack.sweetBerry",
+            None,
+        ),
+        "explosion" | "blast" | "entity_explosion"
+        | "block_explosion" | "self_destruct" => match attacker
+        {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.explosion.player",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.explosion",
+                vec![v()],
+            ),
+        },
+        "bad_respawn_point" | "bed_explosion" => {
+            DeathMessage::vanilla(
+                "death.attack.explosion.by.bed",
+                vec![v()],
+            )
+        }
+        "fireworks" => environmental(
+            "death.attack.fireworks",
+            None,
+        ),
+        "lightning" | "lightning_bolt" => environmental(
+            "death.attack.lightningBolt",
+            None,
+        ),
+        "anvil" | "falling_anvil" => {
+            environmental("death.attack.anvil", None)
+        }
+        "falling_block" => {
+            environmental("death.attack.fallingBlock", None)
+        }
+        "stalactite" | "falling_stalactite" => {
+            environmental("death.attack.stalactite", None)
+        }
+        "stalagmite" => {
+            environmental("death.attack.stalagmite", None)
+        }
+        "fly_into_wall" | "kinetic" => {
+            environmental("death.attack.flyIntoWall", None)
+        }
+        "sonic_boom" | "warden_sonic" => environmental(
+            "death.attack.sonicBoom",
+            Some("death.attack.sonicBoom.player"),
+        ),
+        "magic" | "poison" | "fatal_poison"
+        | "indirect_magic" | "evocation_illager"
+        | "evoker_fangs" | "dragon_breath" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.indirectMagic",
+                "death.attack.indirectMagic.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.magic",
+                vec![v()],
+            ),
+        },
+        "thorns" => match attacker {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.thorns",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "arrow" | "projectile" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.arrow",
+                "death.attack.arrow.item",
+                a,
+            ),
+            // Dispenser / summoned arrow: slain by Arrow.
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![v(), "Arrow".to_string()],
+            ),
+        },
+        "trident" => match attacker {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.trident",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![v(), "Trident".to_string()],
+            ),
+        },
+        "fireball" | "small_fireball" | "wither_skull" => {
+            match attacker {
+                Some(a) => with_attacker(
+                    "death.attack.fireball",
+                    "death.attack.fireball.item",
+                    a,
+                ),
+                None => DeathMessage::vanilla(
+                    "death.attack.mob",
+                    vec![v(), "Small Fireball".to_string()],
+                ),
+            }
+        }
+        "shulker" | "llama" | "llama_spit" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![
+                    v(),
+                    if cause == "shulker" {
+                        "Shulker Bullet".to_string()
+                    } else {
+                        "Llama Spit".to_string()
+                    },
+                ],
+            ),
+        },
+        "snowball" | "egg" | "wind_charge" | "thrown" => {
+            match attacker {
+                Some(a) => with_attacker(
+                    "death.attack.thrown",
+                    "death.attack.thrown.item",
+                    a,
+                ),
+                None => DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                ),
+            }
+        }
+        "mace_smash" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.maceSmash.player",
+                "death.attack.maceSmash.player.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "player" | "player_attack" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.player",
+                "death.attack.player.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "none" | "plugin" | "generic" | "kill" | "suicide"
+        | "generic_kill" | "override" | "piston"
+        | "worldborder" | "outside_border" | "cramming"
+        | "dehydration" | "dry_out" => {
+            if cause == "dehydration" || cause == "dry_out" {
+                DeathMessage::vanilla(
+                    "death.attack.dehydration",
+                    vec![v()],
+                )
+            } else {
+                DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                )
+            }
+        }
+        // Direct entity attack: the cause is the mob's
+        // short name (or melee/entity_attack/ram_attack).
+        _ => match attacker {
+            Some(a) if a.is_player => with_attacker(
+                "death.attack.player",
+                "death.attack.player.item",
+                a,
+            ),
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None if matches!(
+                cause,
+                "melee" | "entity_attack" | "charging"
+                    | "ram_attack" | "mob_attack" | "plugin_ai"
+            ) =>
+            {
+                DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                )
+            }
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![
+                    v(),
+                    entities::entity_display_name(cause),
+                ],
+            ),
+        },
+    }
+}
+
+/// Custom name (`display.Name`) of an item stack's LE-NBT,
+/// when present. Bounded walk of the root compound; any
+/// malformed shape reads as no custom name.
+fn stack_custom_name(stack: &ItemStack) -> Option<String> {
+    let nbt = stack.nbt.as_deref()?;
+    fn read_name(data: &[u8], pos: &mut usize) -> Option<String> {
+        let len = u16::from_le_bytes([
+            *data.get(*pos)?,
+            *data.get(*pos + 1)?,
+        ]) as usize;
+        *pos += 2;
+        let end = pos.checked_add(len)?;
+        let name =
+            std::str::from_utf8(data.get(*pos..end)?).ok()?;
+        *pos = end;
+        Some(name.to_string())
+    }
+    fn skip(
+        data: &[u8],
+        pos: &mut usize,
+        tag: u8,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        let take = |pos: &mut usize, n: usize| -> Option<()> {
+            *pos = pos.checked_add(n)?;
+            (data.len() >= *pos).then_some(())
+        };
+        match tag {
+            1 => take(pos, 1),
+            2 => take(pos, 2),
+            3 | 5 => take(pos, 4),
+            4 | 6 => take(pos, 8),
+            7 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()?)
+            }
+            8 => {
+                read_name(data, pos)?;
+                Some(())
+            }
+            9 => {
+                let elem = *data.get(*pos)?;
+                *pos += 1;
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                for _ in 0..usize::try_from(len).ok()? {
+                    skip(data, pos, elem, depth + 1)?;
+                }
+                Some(())
+            }
+            10 => loop {
+                let inner = *data.get(*pos)?;
+                *pos += 1;
+                if inner == 0 {
+                    return Some(());
+                }
+                read_name(data, pos)?;
+                skip(data, pos, inner, depth + 1)?;
+            },
+            11 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()? * 4)
+            }
+            12 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()? * 8)
+            }
+            _ => None,
+        }
+    }
+    let mut pos = 0usize;
+    if *nbt.get(pos)? != 10 {
+        return None;
+    }
+    pos += 1;
+    read_name(nbt, &mut pos)?;
+    loop {
+        let tag = *nbt.get(pos)?;
+        pos += 1;
+        if tag == 0 {
+            return None;
+        }
+        let name = read_name(nbt, &mut pos)?;
+        if name == "display" && tag == 10 {
+            loop {
+                let inner = *nbt.get(pos)?;
+                pos += 1;
+                if inner == 0 {
+                    return None;
+                }
+                let inner_name = read_name(nbt, &mut pos)?;
+                if inner_name == "Name" && inner == 8 {
+                    let custom = read_name(nbt, &mut pos)?;
+                    return (!custom.is_empty()).then_some(custom);
+                }
+                skip(nbt, &mut pos, inner, 0)?;
+            }
+        }
+        skip(nbt, &mut pos, tag, 0)?;
+    }
+}
+
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     /// Bound IPv6 socket (BDS `server-portv6`), when the
@@ -11112,6 +11711,16 @@ struct Game {
     /// `tick_attached_fireworks`, dropped with the session.
     attached_fireworks: HashMap<SocketAddr, Vec<(
         i64, velors_gameplay::fireworks::BedrockRocket)>>,
+    /// Last entity that hurt each player (name, tick), for
+    /// the vanilla `.player` / fell-assist death-message
+    /// variants when the lethal hit itself is
+    /// environmental. Dropped with the session.
+    recent_attacker: HashMap<SocketAddr, (DeathAttacker, u64)>,
+    /// Display names of just-removed mobs by runtime id, so
+    /// a creeper/TNT that removed itself before its blast
+    /// still names the explosion death message. Bounded;
+    /// entries are only read for same-tick attribution.
+    removed_mob_names: HashMap<i64, String>,
     /// Same-tick dedupe for the emit intercepts in
     /// `apply_entity_event` (ravager roar can fire from
     /// both the damage branch and the hostile decision
@@ -13356,6 +13965,8 @@ impl Game {
             use_start_tick: HashMap::new(),
             timed_hand: HashMap::new(),
             attached_fireworks: HashMap::new(),
+            recent_attacker: HashMap::new(),
+            removed_mob_names: HashMap::new(),
             emit_edge_gate: EmitEdgeGate::default(),
             player_session_gen: HashMap::new(),
             world_state_extra,
@@ -48931,13 +49542,74 @@ impl Game {
 
     fn damage_player(&mut self, addr: SocketAddr, amount: f64,
                      cause: &str) -> f64 {
-        self.damage_player_from(addr, amount, cause, None)
+        self.damage_player_from(addr, amount, cause, None, None)
     }
 
-    /// Damage with attacker position for the shield arc (0.7.0).
+    /// Resolve who dealt a hit to the display name (and
+    /// named held item) the vanilla death message carries.
+    /// A mob that already removed itself (creeper/TNT
+    /// blast) resolves through `removed_mob_names`.
+    fn resolve_death_attacker(
+        &mut self,
+        attacker: Option<TargetRef>,
+    ) -> Option<DeathAttacker> {
+        match attacker? {
+            TargetRef::Player(id) => {
+                let addr = self.addr_by_runtime(id)?;
+                let player = self.players.get(&addr)?;
+                let held = player.inv.selected_slot % 9;
+                let item = player.inv.inventory[held]
+                    .as_ref()
+                    .and_then(stack_custom_name);
+                Some(DeathAttacker {
+                    name: player.username().to_string(),
+                    is_player: true,
+                    item,
+                })
+            }
+            TargetRef::Mob(id) => {
+                for dim in 0..3 {
+                    if let Some(mob) =
+                        self.dims[dim_idx(dim)].find_mob(id)
+                    {
+                        return Some(DeathAttacker {
+                            name: mob.display_name(),
+                            is_player: false,
+                            item: None,
+                        });
+                    }
+                }
+                self.removed_mob_names.get(&id).map(|name| {
+                    DeathAttacker {
+                        name: name.clone(),
+                        is_player: false,
+                        item: None,
+                    }
+                })
+            }
+        }
+    }
+
+    /// Damage with attacker position for the shield arc
+    /// (0.7.0) and attacker identity for the vanilla death
+    /// message attribution.
     fn damage_player_from(&mut self, addr: SocketAddr, amount: f64,
                           cause: &str,
-                          attacker_pos: Option<[f64; 3]>) -> f64 {
+                          attacker_pos: Option<[f64; 3]>,
+                          attacker: Option<TargetRef>) -> f64 {
+        let lethal_amount = amount;
+        let death_attacker =
+            self.resolve_death_attacker(attacker);
+        // Recent attacker BEFORE this hit, for the
+        // environmental `.player` variants; a hit older
+        // than 5 s no longer counts (combat-tracker reset).
+        let recent_attacker = self
+            .recent_attacker
+            .get(&addr)
+            .filter(|(_, tick)| {
+                self.total_ticks.saturating_sub(*tick) <= 100
+            })
+            .map(|(a, _)| a.clone());
         // Gameplay damage toggles (config + matching gamerule).
         let cfg = self.config();
         let blocked = match cause {
@@ -49255,35 +49927,65 @@ impl Game {
         } else {
             dead
         };
+        if dealt > 0.0 {
+            if let Some(a) = &death_attacker {
+                self.recent_attacker.insert(
+                    addr,
+                    (a.clone(), self.total_ticks),
+                );
+            }
+        }
         if dead {
             let username = self
                 .players
                 .get(&addr)
                 .map(|p| p.username().to_string())
                 .unwrap_or_default();
-            let message = if cause.is_empty() {
-                format!("{} died", username)
-            } else {
-                format!("{} died ({})", username, cause)
-            };
-            let message = if self.config().show_death_messages
-                && self.gamerule_bool("showdeathmessages", true) {
-                Some(message)
-            } else {
-                None
-            };
-            self.kill_player(addr, message);
+            let message = vanilla_death_message(
+                &username,
+                cause,
+                lethal_amount,
+                death_attacker.as_ref(),
+                recent_attacker.as_ref(),
+            );
+            let killer = death_attacker
+                .as_ref()
+                .map(|a| a.name.clone());
+            self.kill_player(
+                addr,
+                message,
+                cause,
+                killer.as_deref(),
+            );
         }
         dealt
     }
 
-    fn kill_player(&mut self, addr: SocketAddr, message: Option<String>) {
-        // 072-plugin player.death before (cancellable)
+    fn kill_player(
+        &mut self,
+        addr: SocketAddr,
+        mut message: DeathMessage,
+        cause: &str,
+        killer: Option<&str>,
+    ) {
+        // 072-plugin player.death before (cancellable;
+        // death_message rewrite replaces the vanilla
+        // message with a plain custom one)
         if self.plugins.has_listeners("player.death", "before") {
             let ev = self.fire_plugin_before("player.death", json!({
                 "player": self.plugin_player_json(addr),
-                "message": message,
+                "message": message.plain,
+                "death_message": message.plain,
+                "cause": cause,
+                "killer": killer,
             }));
+            if let Some(custom) = ev
+                .get("death_message")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty() && *m != message.plain)
+            {
+                message = DeathMessage::custom(custom.to_string());
+            }
             if ev.get("cancelled").and_then(|c| c.as_bool())
                 .unwrap_or(false)
             {
@@ -49419,7 +50121,7 @@ impl Game {
             player.fire_ticks = 0;
         }
         self.close_current_window(addr);
-        let (mut drops, dim, pos, username, mut xp_drop) = {
+        let (mut drops, dim, pos, _username, mut xp_drop) = {
             let Some(player) = self.players.get_mut(&addr) else {
                 return;
             };
@@ -49456,6 +50158,19 @@ impl Game {
                 xp_drop,
             )
         };
+        // Death screen: DeathInfo carries the vanilla
+        // translation key + parameters (or the plugin's
+        // plain custom message) to the victim. Always sent;
+        // showdeathmessages only gates the chat broadcast.
+        self.recent_attacker.remove(&addr);
+        if let Some(player) = self.players.get(&addr) {
+            let pkt = if message.custom {
+                death_info_packet(&message.plain, &[])
+            } else {
+                death_info_packet(message.key, &message.params)
+            };
+            player.send_packet(pkt);
+        }
         if let Some(rewritten) = death_drops_rewrite {
             drops = rewritten.into_iter()
                 .map(|(name, count)| {
@@ -49500,13 +50215,14 @@ impl Game {
                 dim,
             );
         }
-        let death_message =
-            message.unwrap_or_else(|| format!("{} died", username));
+        let death_message = message.plain.clone();
         // Plugin events: player.death + entity.death (after).
         let death_data = json!({
             "player": self.plugin_player_json(addr),
             "entity": self.plugin_player_json(addr),
             "is_player": true,
+            "cause": cause,
+            "killer": killer,
             "death_message": death_message,
             "drops": final_drops_json,
             "xp_drop": xp_drop,
@@ -49517,13 +50233,23 @@ impl Game {
         self.fire_plugin_after("player.death", death_data.clone());
         self.fire_plugin_after("entity.death", death_data);
         // showdeathmessages gates the chat broadcast (config
-        // is a veto, as documented). `message` is None for
-        // /kill and when the rule is off; the rule is checked
-        // here so /kill defaults obey it too.
+        // is a veto, as documented); the death screen above
+        // is not gated. Vanilla chat carries the translation
+        // key + parameters so every client renders it in
+        // its own language; a plugin custom message is
+        // plain text.
         if self.config().show_death_messages
             && self.gamerule_bool("showdeathmessages", true)
         {
-            self.broadcast(text_packet(&death_message, None), None, None);
+            let pkt = if message.custom {
+                text_packet(&message.plain, None)
+            } else {
+                translation_text_packet(
+                    message.key,
+                    &message.params,
+                )
+            };
+            self.broadcast(pkt, None, None);
         }
         // doimmediaterespawn: skip the death screen and complete the
         // respawn now (worst-case fallback: hardcore -> spectator).
@@ -60717,7 +61443,8 @@ impl Game {
             ThornsAttacker::Player(id) => {
                 if let Some(a) = self.addr_by_runtime(id) {
                     self.damage_player_from(
-                        a, dmg as f64, "thorns", None);
+                        a, dmg as f64, "thorns", None,
+                        Some(TargetRef::Player(wearer_runtime)));
                 }
             }
             ThornsAttacker::Mob(id) => {
@@ -64777,10 +65504,12 @@ impl Game {
                 cause,
                 knockback_from,
                 knockback_strength,
+                attacker,
             } => {
                 if let Some(addr) = self.addr_by_runtime(player_id) {
                     let dealt = self.damage_player_from(
-                        addr, amount, &cause, knockback_from);
+                        addr, amount, &cause, knockback_from,
+                        attacker);
                     // Knockback only when the hit actually
                     // landed (not i-frames / shield / creative),
                     // except knockback-only events (wind burst,
@@ -65008,7 +65737,9 @@ impl Game {
                                 {
                                     self.damage_player_from(
                                         a, dmg as f64,
-                                        "thorns", None);
+                                        "thorns", None,
+                                        Some(TargetRef::Mob(
+                                            target_id)));
                                 }
                             }
                             ThornsAttacker::Mob(id) => {
@@ -65302,6 +66033,22 @@ impl Game {
                 let _ = (cause, position);
             }
             EntityEvent::RemoveMob { id } => {
+                // Remember the display name briefly: a
+                // creeper/TNT removes itself before its
+                // blast, and the explosion death message
+                // still names it.
+                for dim in 0..3 {
+                    if let Some(mob) =
+                        self.dims[dim_idx(dim)].find_mob(id)
+                    {
+                        if self.removed_mob_names.len() > 512 {
+                            self.removed_mob_names.clear();
+                        }
+                        self.removed_mob_names
+                            .insert(id, mob.display_name());
+                        break;
+                    }
+                }
                 for dim in 0..3 {
                     // POI must_use: release tickets in
                     // whichever dimension holds them
@@ -67723,7 +68470,7 @@ impl Game {
         let ctx = self.tick_context();
         let views = self.player_views();
         let world = self.world.clone();
-        let events = {
+        let mut events = {
             let mobs = &mut self.dims[dim_idx(dim)].mobs;
             entities::explode(
                 mobs,
@@ -67739,6 +68486,21 @@ impl Game {
                 &mut self.rng,
             )
         };
+        // Bed / respawn-anchor blast (block.explode with
+        // no entity source): vanilla death message is
+        // [Intentional Game Design], not "blew up".
+        if kind == Some("block.explode") {
+            for event in &mut events {
+                if let EntityEvent::PlayerDamage {
+                    cause, ..
+                } = event
+                {
+                    if cause == "explosion" {
+                        *cause = "bad_respawn_point".into();
+                    }
+                }
+            }
+        }
         self.apply_entity_events(events);
         // Sculk: explosion is a sourceless vibration
         // (frequency 15), blamed on nobody.
@@ -68717,7 +69479,8 @@ impl Game {
                     };
                     let dealt = self.damage_player_from(
                         target, result.damage, "player",
-                        Some(apos3));
+                        Some(apos3),
+                        Some(TargetRef::Player(attacker_runtime)));
                     if dealt > 0.0 {
                         self.thorns_retaliate_player(
                             target,
@@ -72489,7 +73252,18 @@ impl Game {
             }
             Effect::Kill { target } => {
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
-                    self.kill_player(addr, None);
+                    let username = self.players.get(&addr)
+                        .map(|p| p.username().to_string())
+                        .unwrap_or_default();
+                    self.kill_player(
+                        addr,
+                        DeathMessage::vanilla(
+                            "death.attack.generic",
+                            vec![username],
+                        ),
+                        "kill",
+                        None,
+                    );
                 } else {
                     // Mob target.
                     let ctx = self.tick_context();
@@ -72508,14 +73282,28 @@ impl Game {
                 target,
                 amount,
                 cause,
+                damager,
             } => {
+                let attacker = damager.map(|id| {
+                    if self.addr_by_runtime(id as i64).is_some() {
+                        TargetRef::Player(id as i64)
+                    } else {
+                        TargetRef::Mob(id as i64)
+                    }
+                });
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
-                    self.damage_player(addr, amount as f64, &cause);
+                    self.damage_player_from(
+                        addr,
+                        amount as f64,
+                        &cause,
+                        None,
+                        attacker,
+                    );
                 } else {
                     self.apply_entity_event(EntityEvent::MobDamage {
                         target_id: target as i64,
                         amount: amount as f64,
-                        source: None,
+                        source: attacker,
                         cause,
                         knockback: None,
                     });
@@ -74323,6 +75111,168 @@ mod worker_d_tests {
             .runtime_id("minecraft:glowstone", &[]);
         assert_eq!(table.get(glow).map(|c| c.1), Some(15));
         assert_eq!(table.get(i32::MAX), None);
+    }
+
+    #[test]
+    fn vanilla_death_message_causes() {
+        let zombie = DeathAttacker {
+            name: "Zombie".into(),
+            is_player: false,
+            item: None,
+        };
+        let steve = DeathAttacker {
+            name: "Steve".into(),
+            is_player: true,
+            item: Some("Excalibur".into()),
+        };
+        let case = |cause: &str,
+                    amount: f64,
+                    attacker: Option<&DeathAttacker>,
+                    recent: Option<&DeathAttacker>| {
+            vanilla_death_message(
+                "Alex", cause, amount, attacker, recent,
+            )
+        };
+        // Environmental causes: exact vanilla keys + plain.
+        for (cause, key, plain) in [
+            ("drown", "death.attack.drown", "Alex drowned"),
+            ("in_fire", "death.attack.inFire",
+             "Alex went up in flames"),
+            ("on_fire", "death.attack.onFire",
+             "Alex burned to death"),
+            ("lava", "death.attack.lava",
+             "Alex tried to swim in lava"),
+            ("suffocation", "death.attack.inWall",
+             "Alex suffocated in a wall"),
+            ("void", "death.attack.outOfWorld",
+             "Alex fell out of the world"),
+            ("starve", "death.attack.starve",
+             "Alex starved to death"),
+            ("wither", "death.attack.wither",
+             "Alex withered away"),
+            ("cactus", "death.attack.cactus",
+             "Alex was pricked to death"),
+            ("sweet_berry_bush", "death.attack.sweetBerry",
+             "Alex was poked to death by a sweet berry bush"),
+            ("explosion", "death.attack.explosion",
+             "Alex blew up"),
+            ("bad_respawn_point",
+             "death.attack.explosion.by.bed",
+             "Alex was killed by [Intentional Game Design]"),
+            ("magic", "death.attack.magic",
+             "Alex was killed by magic"),
+            ("freeze", "death.attack.freeze",
+             "Alex froze to death"),
+            ("magma", "death.attack.magma",
+             "Alex discovered the floor was lava"),
+            ("fireworks", "death.attack.fireworks",
+             "Alex went off with a bang"),
+            ("sonic_boom", "death.attack.sonicBoom",
+             "Alex was obliterated by a sonically-charged \
+              shriek"),
+            ("none", "death.attack.generic", "Alex died"),
+            ("kill", "death.attack.generic", "Alex died"),
+        ] {
+            let m = case(cause, 100.0, None, None);
+            assert_eq!(m.key, key, "{cause}");
+            assert_eq!(m.params, vec!["Alex".to_string()]);
+            assert_eq!(m.plain, plain, "{cause}");
+        }
+        // Fall height classes + assist variant.
+        assert_eq!(
+            case("fall", 1.0, None, None).key,
+            "death.attack.fall"
+        );
+        assert_eq!(
+            case("fall", 9.0, None, None).key,
+            "death.fell.accident.generic"
+        );
+        let m = case("fall", 9.0, None, Some(&steve));
+        assert_eq!(m.key, "death.fell.assist.item");
+        assert_eq!(
+            m.plain,
+            "Alex was doomed to fall by Steve using Excalibur"
+        );
+        // Recent attacker environmental variants.
+        assert_eq!(
+            case("lava", 4.0, None, Some(&zombie)).plain,
+            "Alex tried to swim in lava to escape Zombie"
+        );
+        assert_eq!(
+            case("drown", 2.0, None, Some(&zombie)).key,
+            "death.attack.drown.player"
+        );
+        // Entity / player / projectile attribution + item.
+        assert_eq!(
+            case("zombie", 3.0, Some(&zombie), None).plain,
+            "Alex was slain by Zombie"
+        );
+        assert_eq!(
+            case("zombie", 3.0, None, None).plain,
+            "Alex was slain by Zombie",
+            "mob short name is the fallback attribution"
+        );
+        assert_eq!(
+            case("player", 7.0, Some(&steve), None).plain,
+            "Alex was slain by Steve using Excalibur"
+        );
+        assert_eq!(
+            case("arrow", 5.0, Some(&zombie), None).plain,
+            "Alex was shot by Zombie"
+        );
+        assert_eq!(
+            case("arrow", 5.0, None, None).plain,
+            "Alex was slain by Arrow"
+        );
+        assert_eq!(
+            case("trident", 8.0, Some(&steve), None).key,
+            "death.attack.trident"
+        );
+        assert_eq!(
+            case("explosion", 20.0, Some(&zombie), None).plain,
+            "Alex was blown up by Zombie"
+        );
+        assert_eq!(
+            case("thorns", 2.0, Some(&steve), None).plain,
+            "Alex was killed trying to hurt Steve"
+        );
+        assert_eq!(
+            case("wither", 8.0, Some(&zombie), None).plain,
+            "Alex was slain by Zombie",
+            "wither skull direct hit, not the effect"
+        );
+        assert_eq!(
+            case("indirect_magic", 6.0, Some(&zombie), None)
+                .plain,
+            "Alex was killed by Zombie using magic"
+        );
+        assert_eq!(
+            case("cave_spider", 2.0, None, None).plain,
+            "Alex was slain by Cave Spider"
+        );
+    }
+
+    #[test]
+    fn stack_custom_name_reads_display_name() {
+        // LE-NBT root {display: {Name: "Excalibur"}}.
+        let mut nbt = vec![10, 0, 0];
+        nbt.extend_from_slice(&[10, 7, 0]);
+        nbt.extend_from_slice(b"display");
+        nbt.extend_from_slice(&[8, 4, 0]);
+        nbt.extend_from_slice(b"Name");
+        nbt.extend_from_slice(&[9, 0]);
+        nbt.extend_from_slice(b"Excalibur");
+        nbt.extend_from_slice(&[0, 0]);
+        let mut stack =
+            ItemStack::new("minecraft:diamond_sword", 1, 0);
+        assert_eq!(stack_custom_name(&stack), None);
+        stack.nbt = Some(nbt);
+        assert_eq!(
+            stack_custom_name(&stack).as_deref(),
+            Some("Excalibur")
+        );
+        stack.nbt = Some(vec![10, 0]);
+        assert_eq!(stack_custom_name(&stack), None);
     }
 
     #[test]

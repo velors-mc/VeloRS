@@ -2116,7 +2116,11 @@ pub enum EntityEvent {
     /// (Velors `damage_reduction` via `gameplay::damage_after_armor`);
     /// knockback away from `from`.
     PlayerDamage { player_id: i64, amount: f64, cause: String,
-                   knockback_from: Option<DVec3>, knockback_strength: f64 },
+                   knockback_from: Option<DVec3>, knockback_strength: f64,
+                   /// Who dealt it (mob melee/projectile/explosion
+                   /// source), for the vanilla death message
+                   /// attribution. `None` = environmental.
+                   attacker: Option<TargetRef> },
     PlayerEffect { player_id: i64, name: String, amplifier: i32, ticks: i64 },
     PlayerTeleport { player_id: i64, position: DVec3, damage: f64 },
     /// Mob-on-mob damage. Applied by `tick_mobs` post-phase; from
@@ -3970,6 +3974,7 @@ fn plugin_ai_tick(e: &mut Mob, players: &[PlayerView],
                                                 knockback_from:
                                                     Some(e.position),
                                                 knockback_strength: 0.4,
+                                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                                             });
                                     } else {
                                         events.push(
@@ -4490,6 +4495,41 @@ pub fn normalize_entity_kind(kind: &str) -> String {
     format!("minecraft:{}", mapped)
 }
 
+/// English display name for an entity short id, as in the
+/// vanilla language file (`entity.<id>.name`). Most ids are
+/// plain title-case words; the exceptions are ids whose
+/// vanilla name differs from the id words.
+pub fn entity_display_name(short: &str) -> String {
+    match short {
+        "evocation_illager" => return "Evoker".into(),
+        "tnt" | "primed_tnt" => return "Block of TNT".into(),
+        "tnt_minecart" => return "Minecart with TNT".into(),
+        "end_crystal" | "ender_crystal" => {
+            return "End Crystal".into();
+        }
+        "thrown_trident" => return "Trident".into(),
+        "xp_orb" | "experience_orb" => {
+            return "Experience Orb".into();
+        }
+        _ => {}
+    }
+    short
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first
+                    .to_uppercase()
+                    .collect::<String>()
+                    + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Mob {
     pub fn new(runtime_id: i64, kind: &str, position: DVec3,
                dimension: i32) -> Self {
@@ -4777,20 +4817,21 @@ impl Mob {
     /// name when set, else the capitalized entity short name
     /// ("Wolf", "Cat", ...).
     pub fn pet_death_name(&self) -> String {
+        self.display_name()
+    }
+
+    /// Vanilla display name for death messages: the custom
+    /// name when set, else the entity's English name
+    /// ("Cave Spider", "Ender Dragon", ...). Bedrock sends
+    /// this as a plain death-message parameter; the client
+    /// only localizes the surrounding translation key.
+    pub fn display_name(&self) -> String {
         if let Some(name) = &self.custom_name {
-            return name.clone();
-        }
-        let short = self.short.replace('_', " ");
-        let mut chars = short.chars();
-        match chars.next() {
-            Some(c) => {
-                let mut out =
-                    c.to_uppercase().collect::<String>();
-                out.push_str(chars.as_str());
-                out
+            if !name.is_empty() {
+                return name.clone();
             }
-            None => short,
         }
+        entity_display_name(&self.short)
     }
     /// Health attribute triple (min, current, max) for the
     /// server's mob UpdateAttributes packet, sent on MobHurt /
@@ -8119,6 +8160,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
                     cause: "thorns".into(),
                     knockback_from: Some(e.position),
                     knockback_strength: 0.0,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
             Some(TargetRef::Mob(mid)) => {
@@ -8955,6 +8997,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                     cause: "wind_burst".into(),
                     knockback_from: Some(pos),
                     knockback_strength: strength,
+                    attacker: source,
                 });
             }
         }
@@ -9116,6 +9159,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                 player_id: p.runtime_id, amount: dmg,
                 cause: "explosion".into(), knockback_from: Some(pos),
                 knockback_strength: impact,
+                attacker: source,
             });
         }
     }
@@ -12661,6 +12705,7 @@ fn apply_passive_events(
                                 cause: "bee".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: 0.4,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                             if *poison_ticks > 0 {
                                 events.push(EntityEvent::PlayerEffect {
@@ -12715,6 +12760,7 @@ fn apply_passive_events(
                                 cause: "goat".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: *knockback,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                         }
                         TargetRef::Mob(mid) => {
@@ -12870,6 +12916,7 @@ fn apply_passive_events(
                                 cause: "pufferfish".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: 0.2,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                             events.push(EntityEvent::PlayerEffect {
                                 player_id: pid,
@@ -13110,6 +13157,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                                         cause: "goat".into(),
                                         knockback_from: Some(pos),
                                         knockback_strength: kb,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)),
                                     });
                             }
                             e.fuse = 0;
@@ -13417,6 +13465,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                             cause: "ravager".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 1.0,
+                            attacker: Some(TargetRef::Mob(e.runtime_id)),
                         });
                     }
                 }
@@ -13441,6 +13490,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                             cause: "ravager".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.9,
+                            attacker: Some(TargetRef::Mob(e.runtime_id)),
                         });
                     }
                 }
@@ -14140,6 +14190,7 @@ fn tick_evoker_spell_state(e: &mut Mob, players: &[PlayerView],
                                             .into(),
                                     knockback_from: Some(pos),
                                     knockback_strength: 0.4,
+                                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                                 }),
                         TargetRef::Mob(mid) =>
                             events.push(
@@ -16534,7 +16585,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                         amount: melee,
                                         cause: e.short.clone(),
                                         knockback_from: Some(pos),
-                                        knockback_strength: 0.2 });
+                                        knockback_strength: 0.2,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)) });
                             }
                             if magic > 0.0 {
                                 events.push(
@@ -16543,7 +16595,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                         amount: magic,
                                         cause: "magic".into(),
                                         knockback_from: None,
-                                        knockback_strength: 0.0 });
+                                        knockback_strength: 0.0,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)) });
                             }
                         }
                         TargetRef::Mob(mid) => {
@@ -17421,6 +17474,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                     cause: e.short.clone(),
                                     knockback_from: Some(pos),
                                     knockback_strength: 0.4,
+                                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                                 }),
                             TargetRef::Mob(mid) => events.push(
                                 EntityEvent::MobDamage {
@@ -17792,9 +17846,10 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                             EntityEvent::PlayerDamage {
                                 player_id: pid,
                                 amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
-                                cause: "warden".into(),
+                                cause: "sonic_boom".into(),
                                 knockback_from: Some(pos),
-                                knockback_strength: 0.6 }),
+                                knockback_strength: 0.6,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)) }),
                         TargetRef::Mob(mid) => events.push(
                             EntityEvent::MobDamage {
                                 target_id: mid,
@@ -17854,6 +17909,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                 knockback_from: Some(pos),
                                 knockback_strength:
                                     if e.short == "hoglin" { 0.9 } else { 0.4 },
+                                attacker: Some(TargetRef::Mob(
+                                    e.runtime_id)),
                             });
                             // Husk hunger / wither-skeleton
                             // wither (zombie_family core).
@@ -19329,6 +19386,7 @@ fn tick_dragon_machine(e: &mut Mob, players: &[PlayerView],
                     cause: "ender_dragon".into(),
                     knockback_from: Some(e.position),
                     knockback_strength: 0.8,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
         }
@@ -19436,6 +19494,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
                     cause: atk.cause.clone(),
                     knockback_from: Some(e.position),
                     knockback_strength: atk.knockback,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             } else {
                 events.push(EntityEvent::MobDamage {
@@ -19569,9 +19628,10 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
             if let Some((pid, _)) = best {
                 events.push(EntityEvent::PlayerDamage {
                     player_id: pid, amount: 6.0,
-                    cause: "magic".into(),
+                    cause: "indirect_magic".into(),
                     knockback_from: Some(sp.pos),
                     knockback_strength: 0.4,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
             continue;
@@ -20007,6 +20067,7 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
                         cause: "ender_dragon".into(),
                         knockback_from: Some(e.position),
                         knockback_strength: 0.8,
+                        attacker: Some(TargetRef::Mob(e.runtime_id)),
                     });
                 }
             }
@@ -22091,6 +22152,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                             cause: "wither".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.3,
+                            attacker: thrower,
                         });
                         if let Some((name, amplifier, ticks)) =
                             e.effect.clone()
@@ -22134,6 +22196,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         cause: "fireball".into(),
                         knockback_from: Some(pos),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
@@ -22163,6 +22226,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     events.push(EntityEvent::PlayerDamage {
                         player_id: pid, amount: 4.0, cause: "shulker".into(),
                         knockback_from: None, knockback_strength: 0.0,
+                        attacker: thrower,
                     });
                     events.push(EntityEvent::PlayerEffect {
                         player_id: pid, name: "levitation".into(),
@@ -22233,6 +22297,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         cause: "trident".into(),
                         knockback_from: Some(pos),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
@@ -22311,6 +22376,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                             cause: "wind_charge".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.4,
+                            attacker: thrower,
                         });
                     }
                     Some(TargetRef::Mob(mid))
@@ -22365,6 +22431,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                                 cause: "magic".into(),
                                 knockback_from: None,
                                 knockback_strength: 0.0,
+                                attacker: thrower,
                             });
                         } else {
                             events.push(EntityEvent::PlayerEffect {
@@ -22426,6 +22493,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         player_id: pid, amount: dmg, cause: "arrow".into(),
                         knockback_from: Some(pos),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                     // Tipped arrow (stray slowness /
                     // bogged poison from the bow core):
@@ -22504,6 +22572,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         player_id: pid, amount: 0.0, cause: kind.clone(),
                         knockback_from: Some(e.position),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
@@ -22547,7 +22616,8 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         player_id: pid, amount: 1.0,
                         cause: "llama".into(),
                         knockback_from: Some(pos),
-                        knockback_strength: 0.2 }),
+                        knockback_strength: 0.2,
+                        attacker: thrower }),
                 Some(TargetRef::Mob(mid)) => events.push(
                     EntityEvent::MobDamage {
                         target_id: mid, amount: 1.0, source: thrower,
@@ -22627,6 +22697,7 @@ fn firework_blast_damage(
                 cause: "fireworks".into(),
                 knockback_from: Some(centre),
                 knockback_strength: 0.3,
+                attacker: None,
             });
         }
     }
