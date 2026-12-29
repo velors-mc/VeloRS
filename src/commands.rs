@@ -501,7 +501,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
         velors_gameplay::execution_role::BEDROCK_SERVER_ROLE.unpublish_status(),
     ),
     ("random", "partial: value/roll/reset on velors-items RandomSequences (server-owned, snapshot write-back); sequences persisted in random-sequences.txt snapshot"),
-    ("recipe", "partial: give/take validated against the crafting recipe table, * expands to every known recipe id and Effect::Recipe updates the server unlock set/mirror; no UnlockedRecipes (0xC7) client recipe-book sync and no recipe-unlock toast is sent for /recipe yet (the ingredient-pickup ToastRequest is a different path)"),
+    ("recipe", "partial: give/take validated against the crafting recipe table, * expands to every known recipe id, Effect::Recipe updates the server unlock set/mirror and sends real UnlockedRecipes (0xC7) client sync via crafting::UnlockedRecipesSync (respects showrecipemessages gamerule; no generic ToastRequest 0xBA)"),
     ("reload", "full: re-reads server.properties + whitelist/ops/bans, rescans pack folders, flushes chunk cache"),
     ("restart", "partial: saves, then re-executes the server process; on Android the app may need a manual restart"),
     ("return", "unsupported outside a datapack function"),
@@ -510,7 +510,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("swing", "partial: mainhand swing sent live (player Animate 1, mob ActorEvent 4); Java offhand/animation/duration tail has no Bedrock channel and is an honest error; Java-only, not advertised to Bedrock"),
     ("save-all", "partial: flushes the server snapshot (edits/rules/bans/ops); not a vanilla world folder"),
     ("schedule", "partial: schedule clear works; scheduling datapack functions is unsupported (none exist)"),
-    ("scoreboard", "partial: objectives/players (incl. Bedrock players random/test, * = tracked holders) and display with real scoreboard packets; criteria are dummy/trigger only (others are honest errors, never tracked); setdisplay descending is an honest error (server SetDisplayObjective sort_order is hardcoded ascending, the effect carries no sort field)"),
+    ("scoreboard", "partial: objectives/players (incl. Bedrock players random/test, * = tracked holders) and display (ascending/descending) with real scoreboard packets; criteria are dummy/trigger only (others are honest errors, never tracked)"),
     ("spectate", "partial: spectator mode + teleport to target; no true first-person spectating"),
     ("summon", "partial: listed types spawn with server AI; unlisted types are rejected, not faked; Bedrock spawnEvent/nameTag are parsed and validated but not applied yet (warning shown, not silent)"),
     ("give", "partial: Bedrock components JSON is encoded into item NBT (item_lock/keep_on_death reach the client; CanPlaceOn/CanDestroy ride the NBT compound, wire extra lists still empty)"),
@@ -1473,7 +1473,7 @@ pub enum Effect {
 pub enum ScoreboardEffect {
     AddObjective { name: String, criteria: String, display: String },
     RemoveObjective { name: String },
-    SetDisplay { slot: String, objective: Option<String> },
+    SetDisplay { slot: String, objective: Option<String>, descending: bool },
     ModifyDisplayName { name: String, display: String },
     SetScore { objective: String, holder: String, value: i32 },
     ResetScore { objective: String, holder: String },
@@ -8351,6 +8351,7 @@ impl Exec {
                             vec![Effect::Scoreboard(ScoreboardEffect::SetDisplay {
                                 slot,
                                 objective: None,
+                                descending: false,
                             })],
                         );
                     }
@@ -8358,20 +8359,9 @@ impl Exec {
                     if !self.snap.objectives.iter().any(|o| o.name == name) {
                         return err(format!("Unknown objective: {}", name));
                     }
-                    // Bedrock: setdisplay <slot> [objective]
-                    // [ascending|descending]. The sort token was
-                    // silently ignored while the server always
-                    // sends sort_order 0 (ascending): accept
-                    // ascending truthfully, fail descending
-                    // honestly until the effect carries a sort.
-                    // Sort token shape is tree-owned; descending
-                    // stays an honest semantic error (see above).
-                    if c.args.get(4).is_some_and(|sort| sort.eq_ignore_ascii_case("descending")) {
-                        return err(
-                            "setdisplay descending is not wired yet \
-                             (display sort is ascending only); not faked",
-                        );
-                    }
+                    let descending = c.args
+                        .get(4)
+                        .is_some_and(|sort| sort.eq_ignore_ascii_case("descending"));
                     self.snap.score_display.retain(|(s, _)| *s != slot);
                     self.snap
                         .score_display
@@ -8381,6 +8371,7 @@ impl Exec {
                         vec![Effect::Scoreboard(ScoreboardEffect::SetDisplay {
                             slot,
                             objective: Some(name),
+                            descending,
                         })],
                     );
                 }
@@ -14052,12 +14043,10 @@ mod tests {
             );
         }
         assert_eq!(packet_only_command("give"), None);
-        // Recipe toast honesty: /recipe sends no client sync
-        // or toast yet; the old "is server-side" wording hid
-        // that. Ability's encoder exists — only the
-        // override/resend/enforcement wiring is missing.
+        // /recipe sends real UnlockedRecipes (0xC7) sync
+        // packets via crafting::UnlockedRecipesSync.
         let recipe = command_status("recipe").unwrap_or("");
-        assert!(recipe.contains("no UnlockedRecipes"), "{}", recipe);
+        assert!(recipe.contains("UnlockedRecipes (0xC7)"), "{}", recipe);
         assert!(!recipe.contains("is server-side"), "{}", recipe);
         assert!(packet_only_command("ability")
             .unwrap()

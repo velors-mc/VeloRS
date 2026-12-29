@@ -15130,6 +15130,7 @@ impl Game {
                         ScoreboardEffect::SetDisplay {
                             slot,
                             objective: Some(objective),
+                            descending: false,
                         });
                 }
                 "scoreboard.set_score" => {
@@ -73334,36 +73335,39 @@ impl Game {
                 action,
                 name,
             } => {
-                // BH managed lane (CraftGate): apply to
-                // recipe_unlocks too (give: unlock_many, *:
-                // unlock_all; take: lock, *: clear) and mirror
-                // canonical ids into legacy player.recipes --
-                // touching only the mirror left the gate
-                // ignoring /recipe entirely.
+                let show_messages = self.gamerule_bool(
+                    "showrecipemessages",
+                    self.config().show_recipe_messages);
                 for target in targets {
                     if let Some(addr) = self.addr_by_runtime(target as i64) {
                         if let Some(player) = self.players.get_mut(&addr) {
-                            if action == "give" {
-                                if name == "*" {
-                                    player.recipe_unlocks
-                                        .unlock_all();
+                            let sync = if action == "give" {
+                                let sync = if name == "*" {
+                                    let (_, s) = player.recipe_unlocks
+                                        .unlock_all_sync();
+                                    Some(s)
                                 } else {
-                                    player.recipe_unlocks
-                                        .unlock_many(
-                                            [name.as_str()]
-                                                .into_iter());
-                                }
+                                    let (_, s) = player.recipe_unlocks
+                                        .unlock_many_sync(
+                                            [name.as_str()].into_iter(),
+                                            show_messages);
+                                    s
+                                };
                                 for id in player.recipe_unlocks
                                     .serialize().lines()
                                 {
                                     player.recipes
                                         .insert(id.to_string());
                                 }
+                                sync
                             } else if name == "*" {
-                                player.recipe_unlocks.clear();
+                                let (_, s) = player.recipe_unlocks
+                                    .clear_sync();
                                 player.recipes.clear();
+                                Some(s)
                             } else {
-                                player.recipe_unlocks.lock(&name);
+                                let s = player.recipe_unlocks
+                                    .lock_sync(&name);
                                 player.recipes.remove(&name);
                                 // Drop any non-canonical mirror
                                 // spelling of the same recipe.
@@ -73377,6 +73381,10 @@ impl Game {
                                         || crafting::recipe_by_id(r)
                                             .is_none()
                                 });
+                                s
+                            };
+                            if let Some(pkt) = sync.and_then(|s| s.packet()) {
+                                player.send_packet(pkt);
                             }
                         }
                     }
@@ -73472,7 +73480,7 @@ impl Game {
                 self.score_display.retain(|(_, o)| *o != name);
                 self.broadcast(remove_objective_packet(&name), None, None);
             }
-            ScoreboardEffect::SetDisplay { slot, objective } => {
+            ScoreboardEffect::SetDisplay { slot, objective, descending } => {
                 self.score_display.retain(|(s, _)| *s != slot);
                 if let Some(objective) = objective {
                     let display = self
@@ -73481,9 +73489,11 @@ impl Game {
                         .find(|o| o.name == objective)
                         .map(|o| o.display.clone())
                         .unwrap_or_else(|| objective.clone());
+                    let sort_order = if descending { 1 } else { 0 };
                     self.score_display.push((slot.clone(), objective.clone()));
                     self.broadcast(
-                        set_display_objective_packet(&slot, &objective, &display, "dummy", 0),
+                        set_display_objective_packet(
+                            &slot, &objective, &display, "dummy", sort_order),
                         None,
                         None,
                     );
