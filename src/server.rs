@@ -22316,18 +22316,26 @@ impl Game {
         );
     }
 
-    /// LevelSoundEvent to everyone spawned in the dimension,
-    /// acting player included (PocketMine addSound sends to
-    /// chunk viewers, breaker/placer among them). Extra data
-    /// carries the block runtime id for HIT/PLACE.
-    fn broadcast_level_sound(
+    /// LevelSoundEvent to everyone spawned in the same
+    /// world + dimension, acting player included
+    /// (PocketMine addSound sends to chunk viewers,
+    /// breaker/placer among them). Extra data carries the
+    /// block runtime id for HIT/PLACE; the per-session
+    /// translation maps it to a block the client knows.
+    /// World-scoped like `broadcast_level_event_in`: the
+    /// main-world `broadcast` sent extra-world digging /
+    /// placing sounds to main-world players instead of
+    /// the acting player.
+    fn broadcast_level_sound_in(
         &self,
+        world_name: &str,
         sound_type: u32,
         pos: (f32, f32, f32),
         extra_data: i32,
         dimension: i32,
     ) {
-        self.broadcast(
+        self.broadcast_in(
+            world_name,
             crate::animations::level_sound_event_packet(
                 sound_type, pos, extra_data, "", false),
             None,
@@ -39777,8 +39785,12 @@ impl Game {
                     let Some(player) = self.players.get(&addr) else {
                         return;
                     };
-                    action == ACTION_CONTINUE_DESTROY_BLOCK
-                        && player.break_target == Some(pos)
+                    // PocketMine ignores START_BREAK and
+                    // CONTINUE_DESTROY_BLOCK alike for the
+                    // block already being destroyed; a
+                    // repeated START must not restart the
+                    // break (progress + fx/sound cadence).
+                    player.break_target == Some(pos)
                         && player.last_attacked_block == Some(pos)
                 };
                 if duplicate {
@@ -39945,8 +39957,11 @@ impl Game {
             player.break_face = face;
             player.break_block_name = Some(name.clone());
             player.break_block_runtime = Some(runtime);
-            player.break_progress = f64::from(initial_progress);
-            player.break_fx_ticks = 0;
+            if previous != Some(pos) {
+                player.break_progress =
+                    f64::from(initial_progress);
+                player.break_fx_ticks = 0;
+            }
             player.break_speed = speed;
         }
         if previous != Some(pos) {
@@ -40024,10 +40039,18 @@ impl Game {
             let changed = (speed - player.break_speed).abs() > 0.0001;
             player.break_speed = speed;
             player.break_progress += speed;
+            // PocketMine SurvivalBlockBreakHandler:
+            // `fxTicker++ % 5 == 0` -- punch particles +
+            // digging sound on the FIRST tick, then every
+            // 5. Incrementing first delayed the first hit
+            // sound to tick 5, so fast blocks (dirt/sand/
+            // leaves with a tool) broke with no digging
+            // sound at all.
+            let fx = player.break_fx_ticks;
             player.break_fx_ticks += 1;
             (
                 player.break_progress,
-                player.break_fx_ticks,
+                fx,
                 player.break_face,
                 changed,
             )
@@ -40049,7 +40072,8 @@ impl Game {
             // (LevelSoundEvent HIT, extra = block runtime)
             // alongside the punch particles every 5 ticks;
             // 2014 alone is silent on the client.
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::HIT,
                 centre,
                 runtime as i32,
@@ -45084,7 +45108,8 @@ impl Game {
                 return false;
             }
             self.set_block_broadcast_in(&world_name, &world, target, dim, &original, runtime);
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (target.0 as f32 + 0.5, target.1 as f32 + 0.5,
                  target.2 as f32 + 0.5),
@@ -45222,7 +45247,8 @@ impl Game {
             }
             self.set_block_broadcast_in(&world_name, &world, 
                 cell.pos, dim, cell.name, runtime);
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (cell.pos.0 as f32 + 0.5, cell.pos.1 as f32 + 0.5,
                  cell.pos.2 as f32 + 0.5),
@@ -45723,7 +45749,8 @@ impl Game {
             // PocketMine BlockPlaceSound (LevelSoundEvent
             // PLACE, extra = placed block runtime); an
             // UpdateBlock alone makes no sound.
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (target.0 as f32 + 0.5, target.1 as f32 + 0.5,
                  target.2 as f32 + 0.5),

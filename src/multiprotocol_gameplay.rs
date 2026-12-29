@@ -1427,6 +1427,57 @@ fn translate_level_event<'a>(
     Some(std::borrow::Cow::Owned(w.finish()))
 }
 
+/// LevelSoundEvent: for the block sounds (HIT 1, STEP 2,
+/// BREAK 5, PLACE 6) extra-data is the block runtime id the
+/// client resolves to that block family's sound. It must go
+/// through the same substitute mapping as UpdateBlock /
+/// LevelEvent 2001: a newer-than-client block (unknown to
+/// native 766 too) otherwise carries a runtime the client
+/// cannot resolve, so digging/placing it loses its own
+/// sound. Other sounds keep extra-data untouched. The
+/// 786+ tail (actor unique id + fire-at-position presence)
+/// is appended here so both arms share one owner.
+fn translate_level_sound_event<'a>(
+    protocol: u32,
+    packet: &'a [u8],
+    payload_at: usize,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    if protocol >= 2168 {
+        // Sound id becomes a tagged variant there;
+        // not translated yet.
+        return None;
+    }
+    let mut r = Reader::new(packet);
+    r.pos = payload_at;
+    let sound = r.varuint32()?;
+    let pos = r.bytes(12)?.to_vec();
+    let extra = r.varint32()?;
+    let mapped = if matches!(sound, 1 | 2 | 5 | 6) {
+        block_hash_for_client(protocol, extra)
+    } else {
+        extra
+    };
+    if mapped == extra && protocol < 786 {
+        return Some(std::borrow::Cow::Borrowed(packet));
+    }
+    let mut w = Writer::with_capacity(packet.len() + 9);
+    w.packet(PK_LEVEL_SOUND_EVENT);
+    w.varuint(sound as u64);
+    w.bytes(&pos);
+    w.varint(mapped as i64);
+    w.bytes(&packet[r.pos..]);
+    if protocol >= 786 {
+        // 1.21.70+ appends actor unique id (i64 LE,
+        // -1 = world) and an optional fire-at-position
+        // presence byte. Dropping the packet killed
+        // every LevelSoundEvent (eating, bow, block
+        // hit/place) on newer clients.
+        w.bytes(&(-1i64).to_le_bytes());
+        w.u8(0);
+    }
+    Some(std::borrow::Cow::Owned(w.finish()))
+}
+
 /// Native full-container-name (container byte + optional
 /// dynamic id) parsed from a native packet.
 fn read_native_container_name(r: &mut Reader)
@@ -2234,6 +2285,11 @@ pub fn translate_outbound<'a>(
                 translate_level_event(protocol, packet, payload_at)
                     .or_else(|| Some(std::borrow::Cow::Borrowed(packet)))
             }
+            PK_LEVEL_SOUND_EVENT => {
+                translate_level_sound_event(
+                    protocol, packet, payload_at)
+                    .or_else(|| Some(std::borrow::Cow::Borrowed(packet)))
+            }
             _ => Some(std::borrow::Cow::Borrowed(packet)),
         };
     }
@@ -2469,25 +2525,8 @@ pub fn translate_outbound<'a>(
             }
         }
         PK_LEVEL_SOUND_EVENT => {
-            if protocol >= 2168 {
-                // Sound id becomes a tagged variant there;
-                // not translated yet.
-                None
-            } else if protocol >= 786 {
-                // 1.21.70+ appends actor unique id (i64 LE,
-                // -1 = world) and an optional fire-at-position
-                // presence byte. Dropping the packet killed
-                // every LevelSoundEvent (eating, bow, block
-                // hit/place) on newer clients.
-                let mut out =
-                    Vec::with_capacity(packet.len() + 9);
-                out.extend_from_slice(packet);
-                out.extend_from_slice(&(-1i64).to_le_bytes());
-                out.push(0);
-                Some(std::borrow::Cow::Owned(out))
-            } else {
-                Some(std::borrow::Cow::Borrowed(packet))
-            }
+            translate_level_sound_event(
+                protocol, packet, payload_at)
         }
         PK_SET_TITLE | PK_STOP_SOUND => {
             if protocol < 712 {
@@ -4168,6 +4207,67 @@ pub fn capability_matrix() -> Vec<VersionCapability> {
 #[cfg(test)]
 mod gameplay_tests {
     use super::*;
+
+    #[test]
+    fn block_sound_extra_maps_to_client_block() {
+        // Digging/placing a newer-than-client block: the
+        // LevelSoundEvent extra-data must name the
+        // substitute the client actually sees (like
+        // UpdateBlock / LevelEvent 2001), or the client
+        // cannot resolve the block family sound. Native
+        // 766 included: post-native blocks are unknown
+        // there too.
+        let original = representative_hash(
+            "minecraft:acacia_shelf").unwrap();
+        let substitute = block_hash_for_client(766, original);
+        assert_ne!(substitute, original);
+        let sound_packet = |sound: u64, extra: i64| {
+            crate::packets::level_sound_event_packet(
+                sound, (1.5, 64.5, 2.5), extra, "", false,
+                false)
+        };
+        let extra_of = |pkt: &[u8]| {
+            let mut r = Reader::new(pkt);
+            r.pos = 1; // packet id 0x7B, one byte
+            let _sound = r.varuint32().unwrap();
+            r.bytes(12).unwrap();
+            r.varint32().unwrap()
+        };
+        for protocol in [766, 712, 786] {
+            let adapter = SessionAdapter::for_protocol(protocol);
+            for sound in [1u64, 2, 5, 6] {
+                let out = translate_outbound(
+                    &adapter, &sound_packet(sound, original as i64))
+                    .unwrap().into_owned();
+                assert_eq!(
+                    extra_of(&out),
+                    block_hash_for_client(protocol, original),
+                    "protocol {protocol} sound {sound}");
+                if protocol >= 786 {
+                    // actor unique id + presence tail kept.
+                    assert_eq!(&out[out.len() - 9..],
+                               &[0xFF; 8].iter().chain(&[0])
+                                   .copied().collect::<Vec<_>>()[..]);
+                }
+            }
+            // Non-block sounds keep extra-data untouched.
+            let out = translate_outbound(
+                &adapter, &sound_packet(31, original as i64))
+                .unwrap().into_owned();
+            assert_eq!(extra_of(&out), original,
+                       "protocol {protocol} eat");
+            // A block the client knows passes byte-identical
+            // (below the 786 tail).
+            let stone = registry()
+                .runtime_id("minecraft:stone", &[]);
+            let pkt = sound_packet(1, stone as i64);
+            let out = translate_outbound(&adapter, &pkt)
+                .unwrap().into_owned();
+            if protocol < 786 {
+                assert_eq!(out, pkt, "protocol {protocol} stone");
+            }
+        }
+    }
 
     #[test]
     fn join_blocker_translations_2168_plus() {
