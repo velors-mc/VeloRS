@@ -1,0 +1,11 @@
+# How many homes each player may keep. 0 = unlimited.
+max_homes = 3
+
+# Seconds the player must stand still before the teleport lands. 0 = instant.
+warmup_seconds = 3
+
+# Seconds between two teleports for the same player. 0 = no cooldown.
+cooldown_seconds = 10
+
+# Home used by /sethome and /home when no name is given.
+default_home_name = "home"

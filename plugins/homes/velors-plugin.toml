@@ -1,0 +1,62 @@
+id = "homes"
+name = "Homes"
+version = "1.0.0"
+api = "0.1"
+authors = ["MrLemonIR"]
+description = "Player homes with named /sethome, /home, /delhome, /homes and a form picker"
+load = "postworld"
+
+[runtime]
+kind = "subprocess"
+entry = "main.php"
+
+[[commands]]
+name = "sethome"
+description = "Save your current position as a home"
+usage = "/sethome [name]"
+permission = "homes.use"
+params = ["name:string:optional"]
+
+[[commands]]
+name = "home"
+description = "Teleport to a saved home"
+usage = "/home [name]"
+permission = "homes.use"
+params = ["name:string:optional"]
+
+[[commands]]
+name = "delhome"
+description = "Delete a saved home"
+usage = "/delhome <name>"
+permission = "homes.use"
+params = ["name:string"]
+
+[[commands]]
+name = "homes"
+description = "List your saved homes"
+usage = "/homes"
+permission = "homes.use"
+
+[[commands]]
+name = "homesreload"
+description = "Reload the Homes config"
+usage = "/homesreload"
+permission = "homes.admin"
+
+[permissions."homes.use"]
+description = "Use the Homes commands"
+default = "everyone"
+
+[permissions."homes.admin"]
+description = "Reload the Homes config"
+default = "op"
+children = ["homes.use"]
+
+[capabilities]
+player_read = true
+player_write = true
+chat_send = true
+ui_forms = true
+kv = true
+config = true
+scheduler = true
